@@ -49,7 +49,10 @@ func TestMcpNotificationGetsFixedReply(t *testing.T) {
 
 func TestUnknownControlSubtypeErrorText(t *testing.T) {
 	_, out := startFake(t, map[string]string{"FAKECLAUDE_SCRIPT": "unknown_subtype.jsonl"}, Handlers{})
-	lines := waitStdin(t, out, func(l []map[string]any) bool { return responseFor(l, "u5") != nil })
+	// Each request is answered on its own goroutine, so u5's answer can come before u1's.
+	lines := waitStdin(t, out, func(l []map[string]any) bool {
+		return responseFor(l, "u1") != nil && responseFor(l, "u2") != nil && responseFor(l, "u3") != nil && responseFor(l, "u5") != nil
+	})
 	for id, want := range map[string]string{
 		"u1": "Unsupported control request subtype: bogus",
 		"u2": "canUseTool callback is not provided.",
