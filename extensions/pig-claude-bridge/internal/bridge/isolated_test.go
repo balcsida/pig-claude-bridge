@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -410,5 +411,35 @@ func TestIsolatedWriterPanicIsContained(t *testing.T) {
 	finalOf(t, mustStream(h.b.IsolatedStream(context.Background(), h.host, testModel, isolatedContext, nil, "compact-summary", nil, nil)))
 	if log := readDebugLog(t, h.agentDir); !strings.Contains(log, "isolated writer: recovered from panic: writer exploded") {
 		t.Fatalf("log:\n%s", log)
+	}
+}
+
+// A one-off call reports the tokens it cost, and one cancelled before it starts
+// launches no Claude Code (pi-claude-bridge 5630578, d42389e).
+func TestIsolatedStreamReportsUsageAndSkipsACancelledCall(t *testing.T) {
+	isolated := map[string]any{"systemPrompt": "Summarize.", "messages": msgs(userMsg("the conversation"))}
+	options := map[string]any{"cacheRetention": "none"}
+
+	h := newProviderHarness(t, nil)
+	h.script(func(s *spawn) {
+		result := resultFrame("summary")
+		result["usage"] = map[string]any{"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 4}
+		s.client.emit(result)
+		s.client.exit(0, "")
+	})
+	reply := finalOf(t, mustStream(h.b.IsolatedStream(context.Background(), h.host, testModel, isolated, options, "summary", nil, nil)))
+	if u := obj(reply["usage"]); reply["stopReason"] != "stop" || u["input"] != 100 || u["output"] != 20 || u["cacheRead"] != 3 || u["cacheWrite"] != 4 {
+		t.Fatalf("usage = %v (%v)", reply["usage"], reply["stopReason"])
+	}
+	if o := h.lastSpawn().opts; !slices.Equal(o.SettingSources, []string{"user"}) || o.Settings["outputStyle"] != "default" ||
+		!slices.ContainsFunc(o.ExtraArgs, func(e ccproto.ExtraArg) bool { return e.Key == "safe-mode" }) {
+		t.Fatalf("a one-off call loads user settings in safe mode: %+v", o)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	h = newProviderHarness(t, nil)
+	if reply := finalOf(t, mustStream(h.b.IsolatedStream(cancelled, h.host, testModel, isolated, options, "summary", nil, nil))); reply["stopReason"] != "aborted" || len(h.spawns()) != 0 {
+		t.Fatalf("reply = %v, spawns = %d", reply["stopReason"], len(h.spawns()))
 	}
 }

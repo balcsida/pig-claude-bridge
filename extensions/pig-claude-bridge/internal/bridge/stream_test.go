@@ -831,3 +831,30 @@ func TestFallbackMessageEmitsExactEvents(t *testing.T) {
 		t.Errorf("second call id = %v", id)
 	}
 }
+
+// pi-claude-bridge #294: a tool call's arguments show as their text arrives, not only
+// once the text is a complete JSON object.
+func TestToolCallArgumentsShowWhileTheyStream(t *testing.T) {
+	b, _, _ := newTestBridge(t, false)
+	q, _ := newStreamContext("bash")
+	play(t, b, q,
+		streamEvent(t, `{"type":"message_start","message":{"id":"msg_1"}}`),
+		streamEvent(t, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"mcp__custom-tools__bash","id":"toolu_1","input":{}}}`),
+	)
+	for _, step := range []struct {
+		delta string
+		want  map[string]any
+	}{
+		{`{\"comm`, map[string]any{}},
+		{`and\":\"ls -`, map[string]any{"command": "ls -"}},
+		{`la /tmp\",\"time`, map[string]any{"command": "ls -la /tmp"}},
+		{`out\":3`, map[string]any{"command": "ls -la /tmp", "timeout": float64(3)}},
+		{`0}`, map[string]any{"command": "ls -la /tmp", "timeout": float64(30)}},
+	} {
+		play(t, b, q, streamEvent(t, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"`+step.delta+`"}}`))
+		blocks, _ := q.turnBlocks()
+		if got := obj(blocks[0])["arguments"]; !reflect.DeepEqual(got, step.want) {
+			t.Fatalf("after %q: arguments = %v, want %v", step.delta, got, step.want)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccsession"
@@ -183,6 +184,18 @@ func nonEmptyToolResultContent(msg map[string]any, custom map[string]string) (an
 // replaces a tool result, by pi tool call id, with the block Claude Code recorded
 // for it, verbatim. origins lists, per Anthropic message, the indices of the pi
 // messages it came from (a results message collects every result of its turn).
+// blockCount is the number of blocks in an assistant message's content, whichever
+// slice type the host decoded it to.
+func blockCount(content any) int {
+	switch c := content.(type) {
+	case []any:
+		return len(c)
+	case []map[string]any:
+		return len(c)
+	}
+	return 0
+}
+
 func ConvertPiMessages(messages []map[string]any, custom map[string]string, recorded map[string]json.RawMessage) (anthropic []ccsession.Message, sanitizedIDs map[string]string, origins [][]int, err error) {
 	anthropic = []ccsession.Message{}
 	origins = [][]int{}
@@ -204,6 +217,18 @@ func ConvertPiMessages(messages []map[string]any, custom map[string]string, reco
 	// message that is kept.
 	turnResultsIdx, turnAssistantIdx := -1, -1
 	var turnResults []ccsession.Block
+	// The API requires the conversation to end on a user turn. The latest assistant
+	// message with content is the one that can land at the tail: when nothing of it
+	// converts because its thinking cannot be replayed (another provider's, or ours cut
+	// off before its signature), the placeholder below would sit there and Claude Code
+	// retries that shape as an interrupted turn for ever (pi-claude-bridge #248).
+	lastAssistant := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i]["role"] == "assistant" && blockCount(messages[i]["content"]) > 0 {
+			lastAssistant = i
+			break
+		}
+	}
 
 	for piIndex, msg := range messages {
 		switch msg["role"] {
@@ -254,7 +279,14 @@ func ConvertPiMessages(messages []map[string]any, custom map[string]string, reco
 			}
 			// Blocks were present but every one was filtered; empty content is
 			// rejected by the API and dropping the message would break tool pairing.
+			// The exception is that tail turn: there the slot itself is what the API
+			// rejects, and it holds nothing worth keeping.
 			if len(blocks) == 0 {
+				if piIndex == lastAssistant && slices.ContainsFunc(content, func(block map[string]any) bool {
+					return block["type"] == "thinking" && !(msg["provider"] == ProviderID && str(block["thinkingSignature"]) != "")
+				}) {
+					continue
+				}
 				blocks = append(blocks, ccsession.TextBlock{Type: "text", Text: "[incompatible content omitted]"})
 			}
 			turnResultsIdx, turnResults = -1, nil

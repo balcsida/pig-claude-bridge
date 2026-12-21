@@ -18,6 +18,12 @@ import (
 // MinVersion is the oldest Claude Code CLI the bridge supports.
 const MinVersion = "2.1.310"
 
+// InlineResumeVersion is the oldest Claude Code CLI known to resume a prompt written
+// into the session file (Options.ResumeInterruptedTurn): pi-claude-bridge proved it on
+// its bundled 2.1.321, and TestAnInlinePromptAfterAToolResultResumesWithoutASyntheticReply
+// pins it on the installed one.
+const InlineResumeVersion = "2.1.321"
+
 // ResolveExecutable returns the configured path, else the claude found on PATH.
 func ResolveExecutable(configured string) (string, error) {
 	if configured != "" {

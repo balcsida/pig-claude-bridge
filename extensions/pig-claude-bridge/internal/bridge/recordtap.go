@@ -62,8 +62,10 @@ func (b *Bridge) tapRecording(q *QueryContext, frame map[string]any) {
 		if frame["isReplay"] == true {
 			b.incorporate(q, uuid)
 		}
+		// A result CC wrote for a call it never dispatched (it rejected it) is not
+		// pi's result: pi's slot stays open and the next sync writes the one pi holds.
 		for _, raw := range list(msg["content"]) {
-			if block := obj(raw); block["type"] == "tool_result" {
+			if block := obj(raw); block["type"] == "tool_result" && q.answersPiCall(str(block["tool_use_id"])) {
 				q.recording.Result(str(block["tool_use_id"]), uuid)
 			}
 		}
@@ -163,7 +165,7 @@ func (b *Bridge) recordAssistantEmissionLocked(q *QueryContext) {
 			template[k] = v
 		}
 		template["content"] = []any{}
-		step.emitted = &emittedStep{digest: d, index: q.recording.Assistant(d, toolCalls, "", len(content) > 0), template: template, ids: ids}
+		step.emitted = &emittedStep{digest: d, index: q.recording.Assistant(d, toolCalls, "", len(content) > 0, !visibleReply(content)), template: template, ids: ids}
 		for _, apiID := range ids {
 			if part := q.assistantSteps[apiID]; part != nil {
 				part.emitted = step.emitted

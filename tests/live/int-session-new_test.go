@@ -66,14 +66,15 @@ func TestIntSessionNew(t *testing.T) {
 	}
 	postNewLog := string(full[newMarkerLog:])
 
-	// The bridge logs `session_start:new: clearing ... shared sessions` when it observes the event.
-	if !regexp.MustCompile(`session_start:new: clearing \d+ shared session`).MatchString(postNewLog) {
-		fail("no `session_start:new: clearing session` marker — bridge didn't observe /new")
+	// The bridge logs `session_start:new: retaining ... shared session(s)` when it observes the event:
+	// mirrors are keyed by pi session, so switching sessions erases none of them.
+	if !regexp.MustCompile(`session_start:new: retaining \d+ shared session`).MatchString(postNewLog) {
+		fail("no `session_start:new: retaining` marker — bridge didn't observe /new")
 	}
 
 	// First syncResult after /new must be clean-start (sharedSession=null, no prior messages on the fresh agent state).
 	var syncResults []string
-	for _, m := range regexp.MustCompile(`syncResult: path=(reuse|rebuild|clean-start)`).FindAllStringSubmatch(postNewLog, -1) {
+	for _, m := range regexp.MustCompile(`syncResult: path=([a-z-]+)`).FindAllStringSubmatch(postNewLog, -1) {
 		syncResults = append(syncResults, m[1])
 	}
 	t.Logf("  Post-/new syncResults: %q", syncResults)

@@ -42,8 +42,9 @@ var snapshotOptions = map[string]Options{
 	"provider-debug": withDebugFile(providerSnapshotOptions),
 	"isolated-summary": {
 		Model: "claude-opus-5-5", Effort: "high", MaxTurns: 1, Resume: "11111111-1111-1111-1111-111111111111",
-		Tools: []string{}, ToolsSet: true, SettingSourcesSet: true, StrictMcpConfig: true, NoSessionPersistence: true,
-		Settings:     map[string]any{"autoMemoryEnabled": false},
+		Tools: []string{}, ToolsSet: true, SettingSourcesSet: true, SettingSources: []string{"user"}, StrictMcpConfig: true, NoSessionPersistence: true,
+		Settings:     map[string]any{"outputStyle": "default"},
+		ExtraArgs:    []ExtraArg{{Key: "safe-mode"}, {Key: "disable-slash-commands"}},
 		SystemPrompt: "SYSTEM", SystemPromptSet: true, Skills: []string{},
 	},
 }

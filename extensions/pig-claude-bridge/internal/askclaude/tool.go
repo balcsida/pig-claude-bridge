@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/bridge"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/config"
@@ -139,10 +139,6 @@ func run(ctx sdk.Context, h bridge.Host, goCtx context.Context, b *bridge.Bridge
 		OnToolUse: func(id, name string, input any) {
 			calls.Set(id, ToolCallState{Name: MapToolName(name), Status: "complete", RawInput: input})
 		},
-	}
-	var err error
-	if request.SystemPrompt, err = ctx.GetSystemPrompt(); err != nil {
-		return errorResult(prompt, start, err.Error())
 	}
 	if !isolated {
 		session, err := ctx.SessionManager().BuildSessionContext()

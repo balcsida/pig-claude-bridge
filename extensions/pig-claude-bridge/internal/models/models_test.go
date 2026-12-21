@@ -109,10 +109,10 @@ func TestModelsProjection(t *testing.T) {
 	t.Run("pins the order of the generated catalog", func(t *testing.T) {
 		want := []string{
 			"claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
-			"claude-mythos-5-2", "claude-mythos-5-1",
 			"claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
 			"claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5",
 			"claude-haiku-5-5", "claude-haiku-4-5",
+			"claude-mythos-5-2", "claude-mythos-5-1",
 		}
 		if got := ids(BuildModels(Catalog())); !slices.Equal(got, want) {
 			t.Errorf("order = %v, want %v", got, want)
@@ -365,6 +365,25 @@ func TestCatalogContainsCurrentModels(t *testing.T) {
 	for _, id := range ids(BuildModels(catalog)) {
 		if datedAlias.MatchString(id) {
 			t.Errorf("BuildModels kept dated alias %s", id)
+		}
+	}
+}
+
+func TestExtraUsageByChoice(t *testing.T) {
+	for _, c := range []struct {
+		id   string
+		s    LongContextSettings
+		want bool
+	}{
+		{"claude-sonnet-4-6", extra, true},                                                        // 1M only through Extra Usage
+		{"claude-sonnet-4-6", LongContextSettings{Plan: "pro"}, false},                            // not opted in
+		{"claude-opus-4-6", extra, true},                                                          // Pro: the plan does not include 1M
+		{"claude-opus-4-6", LongContextSettings{Plan: "max", LongContextExtraUsage: true}, false}, // the plan includes it
+		{"claude-opus-5-5", extra, false},                                                         // 1M on every plan
+		{"claude-sonnet-4-6", LongContextSettings{Plan: "pro", LongContextExtraUsage: true, ForceTwoHundredK: []string{"claude-sonnet-4-6"}}, false},
+	} {
+		if got := ExtraUsageByChoice(c.id, c.s); got != c.want {
+			t.Errorf("ExtraUsageByChoice(%s, %+v) = %t, want %t", c.id, c.s, got, c.want)
 		}
 	}
 }

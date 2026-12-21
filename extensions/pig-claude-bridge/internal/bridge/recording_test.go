@@ -62,7 +62,7 @@ func TestLiveRecording(t *testing.T) {
 		mustUsers(t, l, messages[:2], 1, "lost", false)
 		mustUsers(t, l, messages, 2, "later", false)
 		l.Acknowledge("later")
-		l.Assistant("done-digest", nil, "done", true)
+		l.Assistant("done-digest", nil, "done", true, false)
 		r := l.Recorded()
 		if !reflect.DeepEqual(r.Digests, digests(t, messages[:1]...)) || !reflect.DeepEqual(r.UUIDs, []string{"prompt"}) {
 			t.Fatalf("recorded = %+v", r)
@@ -71,7 +71,7 @@ func TestLiveRecording(t *testing.T) {
 
 	t.Run("out-of-order parallel results cut only at the end of the complete batch", func(t *testing.T) {
 		l := live(t, nil)
-		l.Assistant("assistant", []string{"X", "Y"}, "assistant-uuid", true)
+		l.Assistant("assistant", []string{"X", "Y"}, "assistant-uuid", true, false)
 		if err := l.Results([]map[string]any{{"role": "assistant", "content": []any{}}, resultMsg("X"), resultMsg("Y")}); err != nil {
 			t.Fatal(err)
 		}
@@ -119,7 +119,7 @@ func TestLiveRecording(t *testing.T) {
 			if !l.HasGaps() {
 				t.Fatalf("%v: CC holds a second copy no slot represents", order)
 			}
-			l.Assistant(digests(t, recUser("later"))[0], nil, "later", true)
+			l.Assistant(digests(t, recUser("later"))[0], nil, "later", true, false)
 			if n := len(l.Recorded().Digests); n != 2 {
 				t.Fatalf("%v: no later slot is covered past the duplicate, got %d", order, n)
 			}
@@ -131,7 +131,7 @@ func TestLiveRecording(t *testing.T) {
 		mustUsers(t, l, []map[string]any{recUser("prompt")}, 0, "p", false)
 		l.Acknowledge("p")
 		l.Acknowledge("p")
-		l.Assistant("answer", nil, "answer-uuid", true)
+		l.Assistant("answer", nil, "answer-uuid", true, false)
 		r := l.Recorded()
 		if !reflect.DeepEqual(r.UUIDs, []string{"p", "answer-uuid"}) || !reflect.DeepEqual(r.Cuttable, []bool{true, true}) || l.HasGaps() {
 			t.Fatalf("recorded = %+v gaps=%v", r, l.HasGaps())
@@ -168,7 +168,7 @@ func TestLiveRecording(t *testing.T) {
 		tool := recToolCall("X")
 		l := live(t, nil)
 		mustUsers(t, l, []map[string]any{ask}, 0, "prompt", false)
-		index := l.Assistant(digests(t, tool)[0], []string{"X"}, "", true)
+		index := l.Assistant(digests(t, tool)[0], []string{"X"}, "", true, false)
 		check := func() {
 			t.Helper()
 			div := func(msgs ...map[string]any) Divergence {

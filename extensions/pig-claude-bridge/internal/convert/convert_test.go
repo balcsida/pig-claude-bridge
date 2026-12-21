@@ -88,22 +88,36 @@ func transcript(t *testing.T, piMessages []map[string]any) []string {
 // settledPrefixes are the prefix lengths at which every tool call issued so far
 // has its result. Truncating mid-turn leaves the repair no choice but to stand
 // in a synthetic stub, so only settled prefixes can be expected to extend cleanly.
+// A boundary whose latest assistant message holds unreplayable thinking and nothing
+// that converts is left out too: ConvertPiMessages drops that message while it is the
+// latest and stands a placeholder in once a later one appears (pi-claude-bridge #248).
 func settledPrefixes(messages []map[string]any) []int {
 	var lengths []int
 	pending := map[string]bool{}
+	droppedAtTail := false
 	for i, msg := range messages {
-		if msg["role"] == "assistant" {
-			blocks, _ := msg["content"].([]any)
+		if blocks, _ := msg["content"].([]any); msg["role"] == "assistant" && len(blocks) > 0 {
+			unreplayable, converts := false, false
 			for _, b := range blocks {
-				if bm, _ := b.(map[string]any); bm["type"] == "toolCall" {
+				bm, _ := b.(map[string]any)
+				replayable := msg["provider"] == ProviderID && str(bm["thinkingSignature"]) != ""
+				switch bm["type"] {
+				case "toolCall":
 					pending[bm["id"].(string)] = true
+					converts = true
+				case "text":
+					converts = converts || str(bm["text"]) != ""
+				case "thinking":
+					unreplayable = unreplayable || !replayable
+					converts = converts || replayable
 				}
 			}
+			droppedAtTail = unreplayable && !converts
 		}
 		if msg["role"] == "toolResult" {
 			delete(pending, msg["toolCallId"].(string))
 		}
-		if len(pending) == 0 {
+		if len(pending) == 0 && !droppedAtTail {
 			lengths = append(lengths, i+1)
 		}
 	}
@@ -284,16 +298,33 @@ func TestConvertPiMessages(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps a slot when every block was filtered", func(t *testing.T) {
-		msgs, _, _, err := ConvertPiMessages(decodeMessages(t, `[{"role":"assistant","provider":"other","content":[{"type":"thinking","thinking":"x","thinkingSignature":"s"},{"type":"mystery"}]}]`), nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := []ccsession.Message{{Role: "assistant", Content: []ccsession.Block{ccsession.TextBlock{Type: "text", Text: "[incompatible content omitted]"}}}}
-		if !reflect.DeepEqual(msgs, want) {
-			t.Fatalf("got %#v", msgs)
-		}
-	})
+	// pi-claude-bridge #248: the tail turn must not be a placeholder, which the API rejects.
+	const foreignThinking = `{"role":"assistant","provider":"other","content":[{"type":"thinking","thinking":"x","thinkingSignature":"s"},{"type":"mystery"}]}`
+	placeholder := ccsession.Message{Role: "assistant", Content: []ccsession.Block{ccsession.TextBlock{Type: "text", Text: "[incompatible content omitted]"}}}
+	text := func(s string) ccsession.Message {
+		return ccsession.Message{Role: "assistant", Content: []ccsession.Block{ccsession.TextBlock{Type: "text", Text: s}}}
+	}
+	for name, c := range map[string]struct {
+		messages string
+		want     []ccsession.Message
+	}{
+		"keeps a slot when every block of an earlier turn was filtered": {
+			`[` + foreignThinking + `,{"role":"assistant","content":[{"type":"text","text":"later"}]}]`, []ccsession.Message{placeholder, text("later")}},
+		"drops the latest turn when its thinking cannot be replayed": {`[` + foreignThinking + `]`, []ccsession.Message{}},
+		"drops the latest turn when the bridge's own thinking has no signature": {
+			`[{"role":"assistant","provider":"claude-bridge","content":[{"type":"thinking","thinking":"cut off"}]}]`, []ccsession.Message{}},
+		"keeps the latest turn's text beside its dropped thinking": {
+			`[{"role":"assistant","provider":"other","content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"answer"}]}]`, []ccsession.Message{text("answer")}},
+		"an empty aborted turn after it does not hide the thinking-only turn": {`[` + foreignThinking + `,{"role":"assistant","content":[]}]`, []ccsession.Message{}},
+		"a latest turn filtered for another reason keeps its slot":            {`[{"role":"assistant","content":[{"type":"mystery"}]}]`, []ccsession.Message{placeholder}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msgs, _, _, err := ConvertPiMessages(decodeMessages(t, c.messages), nil, nil)
+			if err != nil || !reflect.DeepEqual(msgs, c.want) {
+				t.Fatalf("got %#v, %v", msgs, err)
+			}
+		})
+	}
 
 	t.Run("reads assistant content in either slice type", func(t *testing.T) {
 		msgs, _, _, err := ConvertPiMessages([]map[string]any{

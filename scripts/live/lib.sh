@@ -37,14 +37,21 @@ init_pig_home() {
 	mkdir -p "$PIG_CODING_AGENT_DIR" "$LOGDIR"
 	[ -f "$PIG_CODING_AGENT_DIR/settings.json" ] ||
 		printf '{"defaultProvider":"claude-bridge","defaultModel":"claude-haiku-4-5"}\n' > "$PIG_CODING_AGENT_DIR/settings.json"
+	[ -f "$PIG_CODING_AGENT_DIR/claude-bridge.json" ] || disable_ask_claude
 }
+
+# CLAUDE_BRIDGE_TEST_NO_USER_HOOKS=1 runs the suite with provider.disableAllHooks: a hook of
+# ~/.claude/settings.json or of a Claude Code plugin that leaves a worker behind (a memory indexer,
+# say) is a process that outlives pig, which the survivor check reports as a leak of the bridge.
+PROVIDER_CONFIG='{}'
+[ "${CLAUDE_BRIDGE_TEST_NO_USER_HOOKS:-}" = 1 ] && PROVIDER_CONFIG='{"disableAllHooks":true}'
 
 # Enable AskClaude through the agent-dir config (PiG's project config dir name is host-decided).
 enable_ask_claude() {
-	printf '{"askClaude":{"enabled":true}}\n' > "$PIG_CODING_AGENT_DIR/claude-bridge.json"
+	printf '{"askClaude":{"enabled":true},"provider":%s}\n' "$PROVIDER_CONFIG" > "$PIG_CODING_AGENT_DIR/claude-bridge.json"
 }
 disable_ask_claude() {
-	rm -f "$PIG_CODING_AGENT_DIR/claude-bridge.json"
+	printf '{"provider":%s}\n' "$PROVIDER_CONFIG" > "$PIG_CODING_AGENT_DIR/claude-bridge.json"
 }
 
 # A throwaway project with the files the multi-turn prompts read. The TypeScript suite read this
@@ -94,7 +101,9 @@ descendants() {
 # A pig that was killed leaves its runner and Claude Code re-parented to init, so the process tree
 # cannot find them; the exported CLAUDE_BRIDGE_TEST_WORK_DIR marks everything that descended from a run.
 leaked_processes() {
-	local skip=" $$ " p=$$ listing pid
+	# From BASHPID, not $$: called as $(leaked_processes) this runs in a subshell, which carries
+	# the work dir too once a parent script exported it (Linux lists it; it is no survivor).
+	local skip=" $BASHPID " p=$BASHPID listing pid
 	while [ "$p" -gt 1 ]; do
 		p=$(ps -o ppid= -p "$p" | tr -d ' ')
 		[ -n "$p" ] || break

@@ -76,7 +76,7 @@ func TestBuildEnv(t *testing.T) {
 	want := []string{"PATH=/bin", "HOME=/h",
 		"CLAUDE_CODE_ENTRYPOINT=sdk-ts", "CLAUDE_AGENT_SDK_VERSION=0.3.310", "CLAUDE_CODE_SDK_READS_SESSION_STATE=1",
 		"CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1", "CLAUDE_CODE_ELEGANT_MEADOW=0", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=16384",
-		"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1", "CLAUDE_CODE_SILENT_TURN_REMINDER=0",
+		"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1", "CLAUDE_CODE_SILENT_TURN_REMINDER=0", "CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off",
 		"DISABLE_AUTO_COMPACT=1", "ENABLE_CLAUDEAI_MCP_SERVERS=0",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "PI_CODING_AGENT=true"}
 	if !reflect.DeepEqual(env, want) {
@@ -204,5 +204,46 @@ func TestBuildArgsDisallowedTools(t *testing.T) {
 		if strings.HasPrefix(a, "--disallowedTools") {
 			t.Fatal("--disallowedTools emitted when empty")
 		}
+	}
+}
+
+// Only ResumeInterruptedTurn decides whether Claude Code resumes the turn its session
+// file ends with: inherited settings are dropped, and the option lifts CCChildEnv's age-out.
+func TestResumeInterruptedTurn(t *testing.T) {
+	inherited := []string{"CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1", "CLAUDE_CODE_RESUME_PROMPT=Carry on."}
+	last := func(env []string, key string) (v string, ok bool) {
+		for _, kv := range env {
+			if k, val, _ := strings.Cut(kv, "="); k == key {
+				v, ok = val, true
+			}
+		}
+		return v, ok
+	}
+	off := BuildEnv(inherited, Options{})
+	if _, ok := last(off, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN"); ok {
+		t.Errorf("an inherited resume switch survived: %q", off)
+	}
+	if _, ok := last(off, "CLAUDE_CODE_RESUME_PROMPT"); ok {
+		t.Errorf("an inherited resume prompt survived: %q", off)
+	}
+	if v, _ := last(off, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS"); v != "1" {
+		t.Errorf("max age = %q, want the age-out", v)
+	}
+	if slices.Contains(BuildArgs(Options{}), "--await-initialize") {
+		t.Error("--await-initialize without the option")
+	}
+
+	on := BuildEnv(inherited, Options{ResumeInterruptedTurn: true})
+	if v, _ := last(on, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN"); v != "1" {
+		t.Errorf("resume switch = %q", v)
+	}
+	if v, _ := last(on, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS"); v != "0" {
+		t.Errorf("max age = %q, want 0", v)
+	}
+	if _, ok := last(on, "CLAUDE_CODE_RESUME_PROMPT"); ok {
+		t.Errorf("an inherited resume prompt survived: %q", on)
+	}
+	if !slices.Contains(BuildArgs(Options{ResumeInterruptedTurn: true}), "--await-initialize") {
+		t.Error("the inline resume must make Claude Code read initialize first (#306)")
 	}
 }

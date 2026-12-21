@@ -14,14 +14,13 @@ import (
 	"strings"
 	"sync"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccsession"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/config"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/convert"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/models"
-	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/promptcapture"
 )
 
 // claudeMdExcludes keeps Claude Code from loading instruction files pi already forwards.
@@ -104,14 +103,12 @@ func nonSystem(messages []map[string]any) []map[string]any {
 func (b *Bridge) streamSimple(ctx context.Context, host Host, model, piContext, options map[string]any) *sdk.ModelEventStream {
 	b.showStartupNoticeOnce(host)
 	// PiG hands providers a transcript (prompt and tools folded into system
-	// messages): fold it back out to the prompt and tools fields every sync and
-	// prompt-capture lookup below assumes.
+	// messages): fold it back out to the prompt and tools fields the code below reads.
 	piContext = convert.ToBridgeContext(piContext)
 	messages := messagesOf(piContext)
 
-	// Compaction, branch-summary and bug-report calls use cacheRetention "none". Their
-	// prompts bypass the capture boundaries, so they go to an isolated process with no
-	// session sync.
+	// Compaction, branch-summary and bug-report calls use cacheRetention "none": one-off
+	// calls with their own prompt, so they go to an isolated process with no session sync.
 	if str(options["cacheRetention"]) == "none" {
 		b.debugf("provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=%d", len(messages))
 		isolated, _ := b.IsolatedStream(ctx, host, model, piContext, options, "compact-summary", nil, nil) // never errs: a failure is the stream's error event
@@ -120,12 +117,25 @@ func (b *Bridge) streamSimple(ctx context.Context, host Host, model, piContext, 
 
 	stream := sdk.CreateAssistantMessageEventStream()
 	piSessionID := str(options["sessionId"])
+	if piSessionID != "" {
+		b.noticeDroppedTurn(host, piSessionID, nonSystem(messages))
+	}
 
 	lastMsgRole, lastMsg := "", map[string]any(nil)
 	if len(messages) > 0 {
 		lastMsg = messages[len(messages)-1]
 		lastMsgRole = str(lastMsg["role"])
 	}
+	// The result of a call Claude Code rejected while pi ran it ends the turn with
+	// that error. Taken on every call, so it never outlives this one, and checked
+	// before routing: the ending query can still look parked on the call.
+	if rejected, ok := b.takeRejectedToolCall(piSessionID); ok {
+		results, _ := convert.ExtractAllToolResults(messages)
+		if slices.ContainsFunc(results, func(r convert.McpResult) bool { return r.ToolCallID == rejected.toolCallID }) {
+			return errorStream(model, rejected.err)
+		}
+	}
+
 	activeQuery := b.hasActiveQuery()
 	b.debugf("provider: streamSimple called, activeQuery=%t, lastMsgRole=%s", activeQuery, lastMsgRole)
 
@@ -251,41 +261,12 @@ func (b *Bridge) streamSimple(ctx context.Context, host Host, model, piContext, 
 // freshQuery starts a Claude Code process for this call and streams its turn.
 func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEventStream, model, piContext map[string]any, messages []map[string]any,
 	options map[string]any, piSessionID string, unparkedToolResult, rewrittenUnderQuery bool) *sdk.ModelEventStream {
-	// Resolved first: an unaccountable system prompt fails this query before anything
-	// is claimed or reset, leaving no half-built query behind.
 	mcpTools, builtinTools, customToolNameToSdk, customToolNameToPi := resolveMcpTools(piContext, b.askClaudeToolName(), b.deps.Config.Provider.WebToolNames())
-	readTool := "none"
-	for _, tool := range mcpTools {
-		if tool["name"] == "read" {
-			readTool = "mcp"
-		}
-	}
-	// Built from what pi loaded for this run, so --no-context-files and --no-skills
-	// reach Claude Code by leaving nothing to forward. The key is derived from the
-	// transcript replay (ToBridgeContext), not from the recorded keys: under a forced
-	// prompt the transcript head is projected after turn_start, so the host's system
-	// prompt is not the head.
+	// PiG's own prompt, whole: ToBridgeContext joined its sections. It is forwarded as
+	// it is, as the preset's append by default or as the system prompt itself when
+	// provider.systemPromptPreset is off (pi-claude-bridge #262).
 	systemPrompt := str(piContext["systemPrompt"])
-	capture, err := b.captures.ResolveOrDerive(systemPrompt)
-	systemPromptAppend := ""
-	if err == nil && capture != nil {
-		systemPromptAppend, err = promptcapture.ProjectPromptCapture(capture, readTool, config.DebugLogPath(b.deps.AgentDir))
-	}
-	lastMsgRole := ""
-	if len(messages) > 0 {
-		lastMsgRole = str(messages[len(messages)-1]["role"])
-	}
-	if err != nil {
-		// The resolution and the sendability guard stop a turn that would lose its
-		// instructions or leak pi's harness text.
-		results, _ := convert.ExtractAllToolResults(messages)
-		b.diagDump("prompt_capture_unresolved", map[string]any{
-			"promptChars": len([]rune(systemPrompt)), "knownKeys": b.captures.Size(),
-			"reentrantUserQuery": b.hasActiveQuery() && lastMsgRole == "user" && len(results) == 0,
-			"error":              err.Error(),
-		})
-		return errorStream(model, err.Error())
-	}
+	presetOn := b.deps.Config.Provider.PresetOn()
 
 	exe, err := b.resolveExecutable(ctx, host)
 	if err != nil {
@@ -313,9 +294,44 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 	// Read before the sync: with no query parked (an overflow retried after
 	// compaction), the session's mark is the only sign of the rewrite.
 	historyRewritten := rewrittenUnderQuery || b.hasRewriteMark(piSessionID)
-	sum := sha256.Sum256([]byte(systemPromptAppend))
+	digestInput, _ := json.Marshal([]any{presetOn, systemPrompt})
+	sum := sha256.Sum256(digestInput)
 	promptDigest := hex.EncodeToString(sum[:])
-	syncResult, err := b.syncSharedSession(host, piSessionID, messages, customToolNameToSdk, cwd, cliModel, promptDigest)
+	promptBlocks, err := b.extractUserPromptBlocks(messages)
+	if err != nil {
+		return errorStream(model, err.Error())
+	}
+	promptText, _ := extractUserPrompt(messages)
+	hasPrompt := func() bool { return promptText != "" || promptBlocks != nil }
+	// A turn continuing past a rewrite or a resume ends at its tool result, not at a
+	// prompt: say what happened rather than falling into the empty-prompt recovery
+	// below, which is for a shape we do not expect.
+	if !hasPrompt() && (historyRewritten || unparkedToolResult) {
+		promptText = continueAfterResumePrompt
+		if historyRewritten {
+			promptText = continueAfterRewritePrompt
+		}
+		b.debugf("provider: continuing the turn at a tool result (history rewritten=%t), %d msgs", historyRewritten, len(messages))
+	}
+	// After a user or tool-result record, a prompt on stdin makes Claude Code insert a
+	// synthetic "No response requested." reply. The sync writes the prompt into the
+	// session file instead and Claude Code resumes it (pi-claude-bridge #274). An
+	// older binary keeps the stdin path.
+	var inlinePrompt any
+	b.mu.Lock()
+	inlineResume := b.inlineResume
+	b.mu.Unlock()
+	if inlineResume && hasPrompt() {
+		if promptBlocks != nil {
+			inlinePrompt = promptBlocks
+		} else {
+			inlinePrompt = promptText
+		}
+		if !canResumeInline(inlinePrompt) {
+			inlinePrompt = nil
+		}
+	}
+	syncResult, err := b.syncSharedSession(host, piSessionID, messages, customToolNameToSdk, cwd, cliModel, promptDigest, inlinePrompt)
 	if err != nil {
 		return errorStream(model, err.Error())
 	}
@@ -336,24 +352,6 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 		}
 	}
 
-	promptBlocks, err := b.extractUserPromptBlocks(messages)
-	if err != nil {
-		cleanupCreated()
-		return errorStream(model, err.Error())
-	}
-	promptText, _ := extractUserPrompt(messages)
-	hasPrompt := func() bool { return promptText != "" || promptBlocks != nil }
-	// A turn continuing past a rewrite or a resume ends at its tool result, not at a
-	// prompt: say what happened rather than falling into the empty-prompt recovery
-	// below, which is for a shape we do not expect.
-	if historyRewritten && !hasPrompt() {
-		promptText = continueAfterRewritePrompt
-		b.debugf("provider: continuing the turn after a rewritten history, %d msgs rebuilt", len(messages))
-	}
-	if unparkedToolResult && !hasPrompt() {
-		promptText = continueAfterResumePrompt
-		b.debugf("provider: resuming the turn at a tool result with no parked query, %d msgs", len(messages))
-	}
 	q := newQueryContext()
 	q.recording = recording
 	// Guard: an empty prompt means the last context message isn't a user message.
@@ -367,7 +365,7 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 			shared = map[string]any{"sessionId": short(st.CCSessionID), "recorded": len(st.Digests)}
 		}
 		b.diagDump("empty_prompt", map[string]any{
-			"contextLength": len(messages), "lastMsgRole": lastMsgRole, "isReentrant": b.hasActiveQuery(),
+			"contextLength": len(messages), "lastMsgRole": str(messages[len(messages)-1]["role"]), "isReentrant": b.hasActiveQuery(),
 			"activeQueryContexts": len(b.liveContexts()), "activeQueryExists": q.activeQuery != nil,
 			"sharedSession": shared, "messageRoles": strings.Join(roles, " "),
 		})
@@ -395,7 +393,11 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 	// Like a steer, the prompt is recorded only on CC's replay acknowledgement or,
 	// when CC never replays it, on the query's first output (tapRecording): a stdin
 	// write does not prove CC persisted its record.
+	inline := syncResult.InlinePromptUUID != ""
 	promptUUID := newUUID()
+	if inline {
+		promptUUID = syncResult.InlinePromptUUID
+	}
 	if err := recording.Users(history, turnStart(history), promptUUID, false, false); err != nil {
 		cleanupCreated()
 		return errorStream(model, err.Error())
@@ -432,10 +434,16 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 		// User settings only (pi-claude-bridge #198): a repo's .claude/settings.json and
 		// settings.local.json can carry hooks, apiKeyHelper, env and plugins, and Claude Code
 		// trusts the workspace when it isn't interactive, so they would run with no prompt.
-		// ~/.claude/settings.json still loads: Bedrock/Vertex users keep env and apiKeyHelper there.
-		SettingSourcesSet: true, SettingSources: []string{"user"},
+		// ~/.claude/settings.json still loads by default: Bedrock/Vertex users keep env and
+		// apiKeyHelper there. provider.userSettings false opts out (no hooks or plugins from it either).
+		SettingSourcesSet: true, SettingSources: providerSettings.SettingSources(),
 		Tools: builtinTools, ToolsSet: true, PermissionMode: "bypassPermissions", IncludePartialMessages: true,
-		Settings: settings, DebugFile: debugFile, AppendSystemPrompt: systemPromptAppend, ExtraArgs: extraArgs,
+		Settings: settings, DebugFile: debugFile, ExtraArgs: extraArgs, ResumeInterruptedTurn: inline,
+	}
+	if presetOn {
+		opts.AppendSystemPrompt = systemPrompt
+	} else {
+		opts.SystemPrompt, opts.SystemPromptSet = systemPrompt, true
 	}
 	if syncResult.ForkAt != "" {
 		opts.ForkSession, opts.ResumeSessionAt = true, syncResult.ForkAt
@@ -455,8 +463,8 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 			return mcpServer.Handle(ctx, message)
 		}
 	}
-	b.debugf("provider: fresh query model=%s msgs=%d tools=%d resume=%s fork=%s effort=%s strictMcp=%t piSession=%s prompt=%s",
-		cliModel, len(messages), len(mcpTools), orNone(short(syncResult.SessionID)), orNone(short(syncResult.ForkAt)), orDefault(effort), strictMcp, orNone(piSessionID), truncateRunes(promptText, 60))
+	b.debugf("provider: fresh query model=%s msgs=%d tools=%d resume=%s fork=%s effort=%s strictMcp=%t inline=%t promptChars=%d piSession=%s prompt=%s",
+		cliModel, len(messages), len(mcpTools), orNone(short(syncResult.SessionID)), orNone(short(syncResult.ForkAt)), orDefault(effort), strictMcp, inline, len([]rune(systemPrompt)), orNone(piSessionID), truncateRunes(promptText, 60))
 
 	// The query outlives this call, so its process runs on its own context; abort cancels it.
 	// Until the stream takes over below, the call's abort reaches the start-up too.
@@ -486,6 +494,9 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 	go func() {
 		defer b.queries.Done()
 		defer b.recoverHandler("initial prompt push")
+		if inline { // Claude Code reads the prompt from the session file
+			return
+		}
 		msg := userMessage(promptContent, "")
 		msg.UUID = promptUUID
 		if err := promptStream.Push(queryCtx, msg); err != nil {
@@ -544,6 +555,9 @@ func (b *Bridge) freshQuery(ctx context.Context, host Host, stream *sdk.ModelEve
 		abortOnce.Do(func() {
 			// context.AfterFunc runs this on a goroutine of its own.
 			defer b.recoverHandler("abort")
+			if q.isAbandoned() { // abandonQuery committed and killed it already
+				return
+			}
 			// The final snapshot for an aborted query, before anything is torn down.
 			commit(true)
 			b.unregisterContext(q)
@@ -762,9 +776,11 @@ func (b *Bridge) resolveExecutable(ctx context.Context, host Host) (string, erro
 		configured = *p.PathToClaudeCodeExecutable
 	}
 	exe, err := ccproto.ResolveExecutable(configured)
+	inlineResume := false
 	if err == nil {
 		var version string
 		if version, err = ccproto.Version(ctx, exe); err == nil {
+			inlineResume = !ccproto.OlderThan(version, ccproto.InlineResumeVersion)
 			if ccproto.OlderThan(version, ccproto.MinVersion) {
 				host.Notify(fmt.Sprintf("Claude Code %s is older than the supported %s; update it. The bridge continues, but some behaviour may be missing.", version, ccproto.MinVersion), "warning")
 			}
@@ -781,7 +797,7 @@ func (b *Bridge) resolveExecutable(ctx context.Context, host Host) (string, erro
 		return "", err
 	}
 	b.mu.Lock()
-	b.executable = exe
+	b.executable, b.inlineResume = exe, inlineResume
 	b.mu.Unlock()
 	return exe, nil
 }

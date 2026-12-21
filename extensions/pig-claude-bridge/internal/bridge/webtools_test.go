@@ -77,6 +77,20 @@ func awaitWeb(ctx context.Context, b *Bridge, id string) <-chan webAnswer {
 	return out
 }
 
+// waitingWebCall is the call a pi tool already waiting in AwaitWebTool holds. A
+// goroutine calling AwaitWebTool could lose the race with the query's end and get
+// ErrNoWebCall, which is the answer for a tool that starts waiting too late.
+func waitingWebCall(t *testing.T, b *Bridge, id string) *webCall {
+	t.Helper()
+	b.webMu.Lock()
+	defer b.webMu.Unlock()
+	call := b.webCalls[id]
+	if call == nil {
+		t.Fatalf("no web call %s", id)
+	}
+	return call
+}
+
 // searches is a script: init, then a WebSearch call Claude Code runs itself.
 func searches(id, toolUseID string) func(*spawn) {
 	return func(s *spawn) {
@@ -253,20 +267,22 @@ func TestAwaitWebTool(t *testing.T) {
 
 	t.Run("a query that ends first answers with an error", func(t *testing.T) {
 		h, s := start(t)
-		answer := awaitWeb(context.Background(), h.b, "toolu_web")
+		call := waitingWebCall(t, h.b, "toolu_web")
 		s.client.exit(1, "boom")
-		if a := receive(t, answer, "the answer"); a.err != nil || !a.result.IsError || !strings.Contains(a.result.Text, "Claude Code ended") {
-			t.Fatalf("answer = %+v", a)
+		receive(t, call.done, "the answer")
+		if !call.result.IsError || !strings.Contains(call.result.Text, "Claude Code ended") {
+			t.Fatalf("answer = %+v", call.result)
 		}
 		h.waitLive(0)
 	})
 
 	t.Run("a result frame with the call unanswered is not held back", func(t *testing.T) {
 		h, s := start(t)
-		answer := awaitWeb(context.Background(), h.b, "toolu_web")
+		call := waitingWebCall(t, h.b, "toolu_web")
 		finish(s, "gave up")
-		if a := receive(t, answer, "the answer"); a.err != nil || !a.result.IsError {
-			t.Fatalf("answer = %+v", a)
+		receive(t, call.done, "the answer")
+		if !call.result.IsError {
+			t.Fatalf("answer = %+v", call.result)
 		}
 		h.waitLive(0)
 	})

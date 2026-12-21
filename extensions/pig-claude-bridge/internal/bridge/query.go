@@ -3,10 +3,11 @@ package bridge
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/convert"
@@ -57,6 +58,10 @@ type QueryContext struct {
 	// turnToolCallIDs are the tool_use ids emitted this turn; they route a
 	// delivered result to the owning query. Not reset by resetTurnState.
 	turnToolCallIDs []string
+	// dispatchedToolCalls are the tool_use ids Claude Code called our MCP handler for.
+	// A result for a call pi got that is not in here, and is not a web call, is one
+	// Claude Code rejected itself.
+	dispatchedToolCalls map[string]bool
 	// promptStream is how steers reach CC mid-turn.
 	promptStream *PromptStream
 	// pendingSteerUUIDs are steers written or awaiting a write, not yet incorporated
@@ -92,14 +97,11 @@ type QueryContext struct {
 	abort func()
 	// rateLimitRejection is nil when none was seen.
 	rateLimitRejection *rateLimitRejection
-	// lastRateLimitWarnStep is the highest 5% utilization bucket notified; nil
-	// until one was. The threshold is nil when none was reported.
-	lastRateLimitWarnStep      *int
-	lastRateLimitWarnThreshold *float64
-	piSessionID                string
-	historyStale               bool // guarded by Bridge.mu, see above
-	// abandoned: discardRewrittenQuery killed this query; its end must not touch the
-	// session or the stream its replacement owns.
+	piSessionID        string
+	historyStale       bool // guarded by Bridge.mu, see above
+	// abandoned: abandonQuery killed this query (a history rewrite, or a tool call
+	// Claude Code rejected); its end must not touch the session or the pi stream. A
+	// rewrite's replacement owns both; a rejection committed its final recording.
 	abandoned bool
 
 	// Per-turn (reset together by resetTurnState).
@@ -134,11 +136,12 @@ type emittedStep struct {
 
 func newQueryContext() *QueryContext {
 	q := &QueryContext{
-		pendingToolCalls: map[string]PendingToolCall{},
-		pendingResults:   map[string]convert.McpResult{},
-		assistantSteps:   map[string]*assistantStep{},
-		piToolInMessage:  map[string]bool{},
-		hiddenWebCalls:   map[string]bool{},
+		pendingToolCalls:    map[string]PendingToolCall{},
+		pendingResults:      map[string]convert.McpResult{},
+		dispatchedToolCalls: map[string]bool{},
+		assistantSteps:      map[string]*assistantStep{},
+		piToolInMessage:     map[string]bool{},
+		hiddenWebCalls:      map[string]bool{},
 	}
 	q.recording, _ = NewLiveRecording(nil, nil)
 	return q
@@ -397,4 +400,11 @@ func (p *PromptStream) Fail(err error) {
 // dedup, and steering callers add their own.
 func userMessage(content any, priority string) ccproto.UserMessage {
 	return ccproto.UserMessage{Content: content, Priority: priority}
+}
+
+// ownsTurnToolCall reports whether id is a tool call pi was given this turn.
+func (c *QueryContext) ownsTurnToolCall(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Contains(c.turnToolCallIDs, id)
 }

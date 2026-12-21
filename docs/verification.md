@@ -5,10 +5,10 @@ marked *(Task 25)* are filled in by the final verification task.
 
 ## Versions
 
-- Claude Code: `2.1.310 (Claude Code)` (`claude --version`, `~/.local/bin/claude`) at the first run; `2.1.319` at the 2026-11-09 re-run below
+- Claude Code: `2.1.310 (Claude Code)` (`claude --version`, `~/.local/bin/claude`) at the first run; `2.1.319` at the 2026-11-09 re-run below; `2.1.353` at the 2026-12-21 one
 - Agent SDK mirrored: 0.3.310
-- TypeScript reference: pi-claude-bridge commit 6aa276a, plus the ported commits listed in UPSTREAM.md
-- PiG Go SDK: v0.7.0 since 2026-11-09 (v0.5.3 before); the whole unit suite passes unchanged under both
+- TypeScript reference: pi-claude-bridge commit 6aa276a, plus the ported commits listed in UPSTREAM.md (up to f4358a3)
+- PiG Go SDK: v0.9.5 under `github.com/Pi-in-Go/PiG/extensions/sdk` since 2026-12-21 (v0.7.0 since 2026-11-09 and v0.5.3 before, both under the module's old path); the unit suite passed unchanged at each move
 - Go: see `extensions/pig-claude-bridge/go.mod`
 
 ## Contract tests
@@ -66,6 +66,51 @@ the rebuild, attachment and parallel-result live tests that `tests/live` also ru
   in the environment); its logic is covered by the unit test `TestWebToolsAnswerOnlyOnClaudeBridgeModels` only. Run
   once by hand and not kept as tests: a message with `WebFetch` then `read` (PiG ran both, 5 messages recorded, next
   turn `reuse`) and one with `read` then `WebFetch` (PiG ran `read` only, next turn `reuse`).
+- 2026-12-21, claude 2.1.353 on Linux, PiG 0.9.5 (upstream pi 1.9.0), after the catch-up with pi-claude-bridge f4358a3:
+  the whole package passed, 97 tests (`go test -race -tags live -count=1 -v ./internal/ccproto/`, 144 s). Before the
+  catch-up the 2.1.330 set had passed on 2.1.353 too, apart from the two runs noted below. New in this run:
+  - `TestAnInlinePromptAfterAToolResultResumesWithoutASyntheticReply`: a session file ending at a tool result, with
+    the prompt on stdin, makes Claude Code send "No response requested." as an assistant message ahead of it (the
+    control arm). With the prompt written as the file's last record and `Options.ResumeInterruptedTurn`
+    (`CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, `..._MAX_AGE_MS=0`, `--await-initialize`) the one request carries the
+    tool result, the prompt and its image, no filler, the served MCP tool and the appended system prompt; the prompt
+    is on disk once and its uuid is replayed.
+  - `TestPigSystemPromptStaysOnThePlan`: PiG 0.9.5's default prompt (`testdata/pig-0.9.5-default-prompt.txt`), as the
+    preset's append and as the whole system prompt, answered like the control with no `overageInUse`. The account had
+    Extra Usage out of credits (`overageStatus: rejected`), so a gated prompt would have failed with a 400.
+  - `TestTotalTokensReminderOffDropsTheTokenCountdown`: without the variable the request for `claude-haiku-4-5`
+    mentions `total_tokens`; with `CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off` it does not.
+  - `TestSafeModeKeepsSettingsEnvAndDropsCustomizations`: with `--setting-sources=user`, a `settings.json` whose `env`
+    names the stub API still routes the request there under `--safe-mode --disable-slash-commands`, while its
+    `UserPromptSubmit` hook does not run and `CLAUDE.md` is not loaded; without the flags both happen.
+  - `TestUserHooksStayOutWithDisableAllHooksOrNoUserSettings`: the same hook runs by default and does not run with
+    `disableAllHooks:true` in `--settings`, nor with an empty `--setting-sources`.
+  - Two results of the first run on 2.1.353 that were not the bridge's: `get_usage` answered `rate_limits: null`
+    (with `rate_limits_available: true`, in 0.1 s) for some minutes and then the keyed windows again, so
+    `TestGetUsageAnswersWithKeyedWindows` now skips on that reply (the footer falls back to the event's windows);
+    and `TestForkSessionAndSessionIDFlags` failed once because the model answered the first prompt with prose
+    instead of the word, and passed on the next run.
+  - Claude Code's changelog from 2.1.331 to 2.1.353 was read for what the bridge uses: `--tools` given as one value
+    (2.1.333) is how the bridge passes it, `keep_alive` stream-json lines (2.1.333) are skipped by the transport, and
+    the changed attribution of mid-turn messages where feature flags are not fetched (2.1.332) leaves steering
+    working, as the steer cases of `TestIntToolMessage` below show.
+- 2026-12-21, the same versions, `CLAUDE_BRIDGE_TEST_NO_USER_HOOKS=1 scripts/live/run-all.sh`: `verify`,
+  `int-cache-git`, `int-cache`, `int-cross-resume`, `int-multi-turn` and `int-smoke` passed, and so did every Go RPC
+  test that ran (20; `TestIntToolMessage` after its marker was corrected, see below); `TestIntImageSession`,
+  `TestIntSessionResume`, `TestIntWebToolsOnAnotherProvider` and the AskClaude smoke check were skipped (no
+  alternative provider in the environment). The debug logs of the run hold 41 `reuse`, 8 `rebuild`, 1 `prefix-write`
+  and 37 `clean-start` sync decisions; `TestIntCompactMidturnRebuild` took the inline resume (`inline=true` on its
+  continuation query). What the run needed that is not the bridge's:
+  - the user's Claude Code plugin hooks left workers behind that outlived `pig`, hence
+    `CLAUDE_BRIDGE_TEST_NO_USER_HOOKS=1` (`provider.disableAllHooks` in the run's `claude-bridge.json`);
+  - `node` on `PATH` was a wrapper around another runtime, which PiG refuses for the TypeScript fixture extensions
+    ("TypeScript extensions need Node.js 22.13 or newer"), so the run put a real Node first on `PATH`;
+  - on Linux `leaked_processes` listed its own `$(...)` subshell as a survivor (one per check); it now starts from
+    `BASHPID`;
+  - `TestIntSessionCompact`, `TestIntSessionNew`, `int-cross-resume.sh` and `sessionRecordsFrom` still looked for
+    debug lines the 0.5.0 session sync had replaced (`flavor=preserved`, `clearing`, `query done, session=`); they
+    assert the current ones (`syncResult: path=... sessionId=...`, `session_start:new: retaining`,
+    `query-end: outcome=complete ccSession=`), as the TypeScript tests do since 0.11.0.
 - Not covered (as in TypeScript): `DISABLE_AUTO_COMPACT`, steer draining at tool boundaries, `rate_limit_event`
   shape; `updatedInput` on allow cannot be expressed through the client (it answers `can_use_tool` with the
   "not provided" error).

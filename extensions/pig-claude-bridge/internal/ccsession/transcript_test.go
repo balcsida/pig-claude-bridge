@@ -160,3 +160,65 @@ func TestWithField(t *testing.T) {
 		t.Fatalf("%s, %v", got, err)
 	}
 }
+
+func transcriptOf(t *testing.T, lines ...string) []Record {
+	t.Helper()
+	claudeDir := t.TempDir()
+	writeLines(t, claudeDir, "/proj", "s", lines...)
+	records, err := ReadTranscript("s", "/proj", claudeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return records
+}
+
+// pi-claude-bridge #290: Claude Code sends each block of a multi-block record under the
+// record's uuid with its last 12 hex digits replaced by the block index.
+func TestFindBoundaryResolvesAPerBlockUUIDToItsRecord(t *testing.T) {
+	const record = "0f1e2d3c-4b5a-4978-8695-a4b3c2d1e0f9"
+	records := transcriptOf(t, recU1,
+		`{"type":"assistant","uuid":"`+record+`","parentUuid":"u1","sessionId":"s","message":{"role":"assistant","content":[{"type":"text","text":"ONE"},{"type":"text","text":"TWO"}]}}`)
+	for alias, want := range map[string]int{
+		record[:24] + "000000000000":           1,
+		record[:24] + "000000000001":           1,
+		record[:24] + "000000000002":           -1, // the record has no third block
+		"aaaaaaaa-4b5a-4978-8695-000000000000": -1,
+	} {
+		if got := FindBoundary(records, alias); got != want {
+			t.Errorf("FindBoundary(%s) = %d, want %d", alias, got, want)
+		}
+	}
+}
+
+// pi-claude-bridge #327: a second attachment on the same prompt is a sibling, not a child.
+func TestResolveCutKeepsSiblingAttachments(t *testing.T) {
+	sibling := `{"type":"attachment","uuid":"at2","parentUuid":"r1","sessionId":"s","attachment":{"type":"file"}}`
+	next := `{"type":"assistant","uuid":"a2","parentUuid":"at2","sessionId":"s","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`
+	cut, err := ResolveCut(transcriptOf(t, recU1, recA1, recR1, recAt, sibling, next), "r1")
+	// at1 is off the primary chain (a2 hangs from at2), yet it stays inside the cut.
+	if err != nil || cut.UUID != "at2" || cut.Index != 4 {
+		t.Fatalf("cut = %+v, %v", cut, err)
+	}
+}
+
+// pi-claude-bridge #297: a copied checkpoint can make Claude Code resume another branch.
+func TestSavePrefixSessionDropsCheckpoints(t *testing.T) {
+	claudeDir := t.TempDir()
+	writeLines(t, claudeDir, "/proj", "old", recU1, `{"type":"last-prompt","lastPrompt":"hi","leafUuid":"u1","sessionId":"old"}`, recA1)
+	records, err := ReadTranscript("old", "/proj", claudeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Create(Options{ProjectPath: "/proj", ClaudeDir: claudeDir, SessionID: "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddUserMessage("next"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := SavePrefixSession(s, records, "a1")
+	data, _ := os.ReadFile(s.Path())
+	if err != nil || n != 3 || strings.Contains(string(data), "last-prompt") {
+		t.Fatalf("n = %d, %v:\n%s", n, err, data)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
+	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/models"
 )
 
 const rateLimitHeaderPrefix = "anthropic-ratelimit-unified"
@@ -21,6 +22,7 @@ var windowAbbreviations = map[string]string{
 	"five_hour":                  "5h",
 	"seven_day":                  "7d",
 	"seven_day_overage_included": "7d_oi",
+	"overage":                    "overage",
 }
 
 // UsageWindow is one unified rate-limit window. Nil fields were absent.
@@ -43,6 +45,8 @@ type RateLimitInfo struct {
 	SurpassedThreshold *float64
 	// IsUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
 	IsUsingOverage bool
+	// OverageInUse: the request was billed to Extra Usage, whatever the plan windows say.
+	OverageInUse   bool
 	UnifiedWindows map[string]*UsageWindow
 }
 
@@ -69,8 +73,20 @@ func rateLimitHeaders(info RateLimitInfo) map[string]string {
 	setNumber("reset", info.ResetsAt)
 	set("representative-claim", info.RateLimitType, info.RateLimitType != "")
 	set("overage-status", info.OverageStatus, info.OverageStatus != "")
-	setNumber("overage-reset", info.OverageResetsAt)
-	for name, window := range info.UnifiedWindows {
+
+	// unifiedWindows never includes overage, and a warning Claude Code keeps after
+	// losing the window readings arrives without it; the event's own window fills in
+	// (pi-claude-bridge #275).
+	windows := maps.Clone(info.UnifiedWindows)
+	if _, known := windowAbbreviations[info.RateLimitType]; known && info.Utilization != nil && windows[info.RateLimitType] == nil {
+		if windows == nil {
+			windows = map[string]*UsageWindow{}
+		}
+		windows[info.RateLimitType] = &UsageWindow{Utilization: info.Utilization, ResetsAt: info.ResetsAt}
+	}
+	// Sorted, so two windows sharing an abbreviation resolve the same way every time.
+	for _, name := range slices.Sorted(maps.Keys(windows)) {
+		window := windows[name]
 		if window == nil {
 			continue
 		}
@@ -81,6 +97,8 @@ func rateLimitHeaders(info RateLimitInfo) map[string]string {
 		setNumber(abbreviation+"-utilization", window.Utilization)
 		setNumber(abbreviation+"-reset", window.ResetsAt)
 	}
+	// After the windows, so an explicit overage reset wins over the event's generic one.
+	setNumber("overage-reset", info.OverageResetsAt)
 	return headers
 }
 
@@ -157,23 +175,37 @@ func (b *Bridge) reportHeldRateLimit(q *QueryContext) {
 	b.debugf("rate limit: headers %s", headers)
 }
 
-// handleRateLimitEvent is the consume loop's reaction to a rate_limit_event frame
-// (index.ts:1550-1582): hold and report the event, then notify the user and keep
-// the dedupe bookkeeping.
+// thirdPartySuspect is why Anthropic would bill or refuse Extra Usage with the plan
+// limit not reached: it classifies some system prompts as a third-party app's.
+const thirdPartySuspect = "no plan limit was reported as reached, so Anthropic may have read the system prompt as a third-party app"
+
+// rateLimitWarning is the last warning shown for one plan window.
+type rateLimitWarning struct {
+	resetsAt  *float64
+	step      int
+	threshold *float64
+}
+
+// handleRateLimitEvent is the consume loop's reaction to a rate_limit_event frame:
+// hold and report the event, then notify the user and keep the dedupe bookkeeping.
 func (b *Bridge) handleRateLimitEvent(host Host, q *QueryContext, info RateLimitInfo) {
 	q.mu.Lock()
 	q.heldRateLimit = &info
+	modelID := str(q.model["id"])
 	q.mu.Unlock()
 	b.reportHeldRateLimit(q)
 
-	q.mu.Lock()
-	notice := ""
+	var notices []string
+	b.mu.Lock()
+	// Claude Code sets isUsingOverage only when a rejected plan window is served from
+	// Extra Usage; overageInUse alone means the request was billed there anyway.
+	if info.OverageInUse && info.Status != "rejected" && !info.IsUsingOverage &&
+		!models.ExtraUsageByChoice(modelID, b.longContext) && !b.warnedUnplannedOverage {
+		b.warnedUnplannedOverage = true
+		notices = append(notices, "Claude Code request billed to Extra Usage: "+thirdPartySuspect+", or this model needs usage credits on your plan")
+	}
 	switch info.Status {
 	case "rejected":
-		// Held so the failure Claude Code sends next can be named as a rate limit.
-		q.rateLimitRejection = &rateLimitRejection{RateLimitType: info.RateLimitType, ResetsAt: info.ResetsAt}
-		// The notice supersedes warnings; re-arm so the next window's warnings fire.
-		q.lastRateLimitWarnStep, q.lastRateLimitWarnThreshold = nil, nil
 		resetsAt := "unknown"
 		if info.ResetsAt != nil && *info.ResetsAt != 0 {
 			resetsAt = formatResetTime(*info.ResetsAt)
@@ -188,36 +220,49 @@ func (b *Bridge) handleRateLimitEvent(host Host, q *QueryContext, info RateLimit
 			if resetsAt != "unknown" {
 				until = " until " + resetsAt
 			}
-			notice = fmt.Sprintf("Claude subscription rate limit reached (%s) — requests are now billed to Extra Usage%s", kind, until)
+			notices = append(notices, fmt.Sprintf("Claude subscription rate limit reached (%s) — requests are now billed to Extra Usage%s", kind, until))
 		} else {
-			notice = fmt.Sprintf("Claude subscription rate limit reached (%s) — resets at %s", kind, resetsAt)
+			notices = append(notices, fmt.Sprintf("Claude subscription rate limit reached (%s) — resets at %s", kind, resetsAt))
 		}
-	case "allowed":
-		// Back under the threshold (window reset): re-arm the warning dedupe.
-		q.lastRateLimitWarnStep, q.lastRateLimitWarnThreshold = nil, nil
 	case "allowed_warning":
-		// utilization is a fraction (0..1). The SDK emits one event per request, so
-		// only re-notify when the level rises past a new 5% step or the threshold changes.
+		// utilization is a fraction (0..1). Claude Code emits one event per request, so
+		// a window warns again only past a new 5% step, on a new threshold, or once it
+		// has reset (pi-claude-bridge #315).
 		utilization := 0.0
 		if info.Utilization != nil {
 			utilization = *info.Utilization
 		}
 		percent := int(math.Floor(utilization*100 + 0.5)) // Math.round
 		step := percent / 5
-		rose := q.lastRateLimitWarnStep == nil || step > *q.lastRateLimitWarnStep
-		if rose || !sameFloat(info.SurpassedThreshold, q.lastRateLimitWarnThreshold) {
-			q.lastRateLimitWarnStep = &step
-			q.lastRateLimitWarnThreshold = info.SurpassedThreshold
-			notice = fmt.Sprintf("Claude rate limit warning: %d%% used (%s)", percent, info.RateLimitType)
+		previous, seen := b.rateLimitWarnings[info.RateLimitType]
+		// A warning can omit its reset time; keep the last known time for that limit.
+		resetsAt := info.ResetsAt
+		if resetsAt == nil {
+			resetsAt = previous.resetsAt
+		}
+		rolledOver := info.ResetsAt != nil && previous.resetsAt != nil && *info.ResetsAt != *previous.resetsAt
+		if !seen || rolledOver || step > previous.step || !sameFloat(info.SurpassedThreshold, previous.threshold) {
+			b.rateLimitWarnings[info.RateLimitType] = rateLimitWarning{resetsAt: resetsAt, step: step, threshold: info.SurpassedThreshold}
+			notices = append(notices, fmt.Sprintf("Claude rate limit warning: %d%% used (%s)", percent, info.RateLimitType))
+		} else {
+			previous.resetsAt = resetsAt
+			b.rateLimitWarnings[info.RateLimitType] = previous
 		}
 	}
-	q.mu.Unlock()
-	if notice != "" && host != nil { // the TypeScript's piUI?.notify
-		host.Notify(notice, "warning")
-	}
+	b.mu.Unlock()
+
 	q.mu.Lock()
+	if info.Status == "rejected" {
+		// Held so the failure Claude Code sends next can be named as a rate limit.
+		q.rateLimitRejection = &rateLimitRejection{RateLimitType: info.RateLimitType, ResetsAt: info.ResetsAt}
+	}
 	client := q.activeQuery
 	q.mu.Unlock()
+	if host != nil { // the TypeScript's piUI?.notify
+		for _, notice := range notices {
+			host.Notify(notice, "warning")
+		}
+	}
 	b.showUsage(host, client, info.UnifiedWindows)
 }
 

@@ -16,37 +16,18 @@ func skill(name string, disabled bool) map[string]any {
 }
 
 func TestSkillsBlockRendering(t *testing.T) {
-	t.Run("formats skills and names the MCP read tool for provider queries", func(t *testing.T) {
-		result, ok := RenderSkillsBlock([]map[string]any{skill("browser", false)}, "mcp")
-		if !ok || !strings.HasPrefix(result, "The following skills") {
-			t.Fatalf("got %q", result)
-		}
-		if !strings.Contains(result, "Use the read tool (mcp__custom-tools__read)") {
-			t.Fatal("missing mcp read tool")
-		}
-		if !strings.Contains(result, "<location>/skills/browser/SKILL.md</location>") {
-			t.Fatal("missing location")
-		}
-	})
-
-	t.Run("keeps the native read-tool instruction for AskClaude", func(t *testing.T) {
-		result, _ := RenderSkillsBlock([]map[string]any{skill("browser", false)}, "native")
-		if !strings.Contains(result, "Use the read tool to load") || strings.Contains(result, "mcp__custom-tools__read") {
+	t.Run("keeps Pi's read-tool instruction and each skill's location", func(t *testing.T) {
+		result := RenderSkillsBlock([]map[string]any{skill("browser", false)})
+		if !strings.HasPrefix(result, "The following skills") || !strings.Contains(result, "Use the read tool to load") ||
+			!strings.Contains(result, "<location>/skills/browser/SKILL.md</location>") {
 			t.Fatalf("got %q", result)
 		}
 	})
 
-	t.Run("emits nothing without a usable reader or visible skills", func(t *testing.T) {
-		for name, c := range map[string]struct {
-			skills   []map[string]any
-			readTool string
-		}{
-			"none reader":     {[]map[string]any{skill("browser", false)}, "none"},
-			"no skills":       {nil, "mcp"},
-			"only hidden one": {[]map[string]any{skill("hidden", true)}, "mcp"},
-		} {
-			if got, ok := RenderSkillsBlock(c.skills, c.readTool); ok || got != "" {
-				t.Errorf("%s: got %q, %v", name, got, ok)
+	t.Run("emits nothing without visible skills", func(t *testing.T) {
+		for name, skills := range map[string][]map[string]any{"no skills": nil, "only hidden one": {skill("hidden", true)}} {
+			if got := RenderSkillsBlock(skills); got != "" {
+				t.Errorf("%s: got %q", name, got)
 			}
 		}
 	})
@@ -54,7 +35,7 @@ func TestSkillsBlockRendering(t *testing.T) {
 	t.Run("uses Pi's XML escaping", func(t *testing.T) {
 		escaped := skill("browser", false)
 		escaped["description"] = "read <this> & that"
-		result, _ := RenderSkillsBlock([]map[string]any{escaped}, "native")
+		result := RenderSkillsBlock([]map[string]any{escaped})
 		if !strings.Contains(result, "read &lt;this&gt; &amp; that") {
 			t.Fatalf("got %q", result)
 		}
@@ -66,7 +47,7 @@ func TestSkillsBlockRendering(t *testing.T) {
 			"When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n" +
 			"\n<available_skills>\n  <skill>\n    <name>a&quot;b</name>\n    <description>it&apos;s</description>\n    <location>/x</location>\n  </skill>\n</available_skills>"
 		s := map[string]any{"name": `a"b`, "description": "it's", "filePath": "/x"}
-		if got, _ := RenderSkillsBlock([]map[string]any{s}, "native"); got != want {
+		if got := RenderSkillsBlock([]map[string]any{s}); got != want {
 			t.Fatalf("got %q", got)
 		}
 	})

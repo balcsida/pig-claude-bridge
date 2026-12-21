@@ -8,7 +8,6 @@ import (
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/config"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/models"
-	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/promptcapture"
 )
 
 // queueStartupNotices collects the defaults that silently cost the user something
@@ -72,19 +71,6 @@ func (b *Bridge) reportLeaks(label string) {
 		return
 	}
 	b.debugf("WARNING: %s left state behind — contexts=%d pendingToolCalls=%d promptStreams=%d", label, len(contexts), pendingCalls, liveStreams)
-}
-
-// debugCaptureMiss logs why a system prompt matched no capture.
-func (b *Bridge) debugCaptureMiss(d promptcapture.Diagnostic) {
-	if len(d.Matches) == 0 {
-		b.debugf("prompt-capture: no match for %d-char system prompt. no known captures to compare against. known keys=0", len(d.SystemPrompt))
-		return
-	}
-	first := d.Matches[0]
-	at := first.FirstDivergent
-	from, to := max(at-40, 0), min(at+60, len(d.SystemPrompt))
-	b.debugf("prompt-capture: no match for %d-char system prompt. closest known (%d-char) shares its first %d chars and diverges at offset %d: %q known keys=%d",
-		len(d.SystemPrompt), len(first.Key), at, at, d.SystemPrompt[from:to], len(d.Matches))
 }
 
 // LongContextSettings reads the plan facts that decide whether a [1m] id is served, for

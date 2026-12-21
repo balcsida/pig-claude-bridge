@@ -1,6 +1,6 @@
 # pig-claude-bridge
 
-A native Go extension for [PiG](https://github.com/MichaelKinsy/PiG) that integrates Claude Code. It is a port of [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) (TypeScript, for Pi) with the same behaviour, and it speaks Claude Code's stdio protocol itself instead of loading the Node Agent SDK. Pi-claude-bridge was originally based on [claude-agent-sdk-pi](https://github.com/prateekmedia/claude-agent-sdk-pi) by Prateek Sunal.
+A native Go extension for [PiG](https://github.com/Pi-in-Go/PiG) that integrates Claude Code. It is a port of [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) (TypeScript, for Pi) with the same behaviour, and it speaks Claude Code's stdio protocol itself instead of loading the Node Agent SDK. Pi-claude-bridge was originally based on [claude-agent-sdk-pi](https://github.com/prateekmedia/claude-agent-sdk-pi) by Prateek Sunal.
 
 1. **Provider**: use Opus/Sonnet/Haiku as models in PiG, with all tool calls flowing through PiG's tool loop
 2. **AskClaude tool**: delegate tasks or questions to Claude Code when using another provider (opt-in, deprecated upstream)
@@ -17,9 +17,9 @@ Update it with `pig update npm:pig-claude-bridge`. To follow `main` instead of r
 
 Requirements:
 
-- PiG 0.5.3 or newer.
+- PiG 0.9.5 or newer: the extension builds against PiG's Go SDK at `github.com/Pi-in-Go/PiG/extensions/sdk`, which older releases do not ship under that path.
 - Go 1.26 or newer. PiG builds the extension from source the first time it loads it.
-- Claude Code 2.1.310 or newer, logged in, as `claude` on `PATH` or at the path in `provider.pathToClaudeCodeExecutable`. An older binary works but shows a one-time notice, because the port is verified against 2.1.310.
+- Claude Code 2.1.310 or newer, logged in, as `claude` on `PATH` or at the path in `provider.pathToClaudeCodeExecutable`. An older binary works but shows a one-time notice. Below 2.1.321 a prompt that follows a tool result (after a mid-turn compaction or a restart) goes to Claude Code's stdin, where it gets a stray "No response requested." reply put before it; from 2.1.321 on the bridge has Claude Code resume it from the session file. Last verified against 2.1.353.
 - macOS or Linux. Windows is untested (the package is Unix-only; see [docs/compatibility.md](docs/compatibility.md)).
 
 To try it without installing: `pig -e /path/to/pig-claude-bridge`.
@@ -28,7 +28,7 @@ To try it without installing: `pig -e /path/to/pig-claude-bridge`.
 
 Use `/model` to select any Claude model in the catalog, e.g. `claude-bridge/claude-opus-5` or `claude-bridge/claude-haiku-4-5`.
 
-Behind the scenes, PiG's tools are bridged to Claude Code but everything works like normal in PiG. Bash commands get Claude Code's 120-second default timeout since PiG's bash has none. Skills are forwarded to Claude Code's system prompt, and steering mid-turn reaches Claude at the next tool boundary.
+Behind the scenes, PiG's tools are bridged to Claude Code but everything works like normal in PiG. Bash commands get Claude Code's 120-second default timeout since PiG's bash has none. PiG's whole system prompt (tools, rules, context files, skills) is forwarded to Claude Code, after Claude Code's own by default, and steering mid-turn reaches Claude at the next tool boundary.
 
 The model list is a static table generated from the Anthropic catalog of `@earendil-works/pi-ai` 1.5.0 (`scripts/dev/gen-catalog.mjs`) and registered when the extension loads; it does not follow later catalog updates. Models Claude Code ships before pi-ai does (currently Fable 5.2 and Mythos 5.2/5.1) are listed by hand in `internal/models/pending.go` until a regenerated catalog carries them. Dated snapshot ids are not shown. See [docs/compatibility.md](docs/compatibility.md) (D5).
 
@@ -91,6 +91,9 @@ The extension asks PiG for the directory; nothing is hard-coded. A missing or un
 - `forceTwoHundredK`: array of model ids to pin to 200K context (bare id, no `[1m]` suffix). Use if the catalog declares a model at 1M but Claude Code won't serve it on your plan.
 - `strictMcpConfig`: block MCP servers from `~/.claude.json` / `.mcp.json` (default `true`). Cloud MCP (Gmail/Drive via claude.ai OAuth) is always blocked.
 - `autoMemoryEnabled`: enable Claude Code's auto-memory system (default `false`)
+- `systemPromptPreset`: Claude Code's own system prompt goes in front, with PiG's whole prompt appended (default `"claude_code"`). Set to `false` to make PiG's prompt the whole system prompt. Any other value is reported in the debug log and counts as `"claude_code"`.
+- `userSettings`: set to `false` to stop Claude Code reading `~/.claude/settings.json` on bridge turns (default `true`). Its hooks, plugins, `env` and `apiKeyHelper` then don't run, so use it with a subscription login, not Bedrock or Vertex. The login itself is unaffected. A project's `.claude/settings*.json` is never loaded either way.
+- `disableAllHooks`: stop Claude Code from running the hooks of `~/.claude/settings.json` and of its plugins inside bridge turns (default `false`). Use it when a PiG extension already runs those hooks, or when a hook should not see bridge sessions (a transcript indexer, for example). Managed hooks still run.
 - `webTools` (default `false`): give the model Claude Code's own `WebSearch` and `WebFetch`. Claude Code runs the call itself; PiG shows it as a call of a PiG tool of the same name, which the extension registers and which returns Claude Code's result. The call and its result are ordinary messages in PiG's history, so they survive a session the bridge rebuilds from it. Three limits: PiG's tool hooks see the call but cannot stop it, since Claude Code has already started it; a web call that follows a PiG tool call in the same model message stays inside Claude Code and PiG shows only the answer; and on a model of another provider the tools return an error (`WebSearch is only available on claude-bridge models`). No other Claude Code tool can be turned on.
 - `pathToClaudeCodeExecutable`: path to the `claude` binary, used instead of the one on `PATH`. A path ending in `.js`, `.mjs` or `.ts` is run through `node`, as the Agent SDK does.
 
@@ -132,6 +135,8 @@ cd tests/live && go test -race -tags live -count=1 -v ./...
 cd extensions/pig-claude-bridge && go test -race -tags live ./internal/ccproto/   # contract tests
 ```
 
+Bridge turns run the hooks of your `~/.claude/settings.json` and Claude Code plugins. One that leaves a worker behind (a transcript indexer, say) outlives `pig`, which the scripts and the Go harness report as a leaked process. `CLAUDE_BRIDGE_TEST_NO_USER_HOOKS=1` runs the suite with `provider.disableAllHooks`.
+
 Details, versions and recorded results are in [docs/verification.md](docs/verification.md).
 
 ## Debugging
@@ -147,30 +152,23 @@ Both can contain prompt text; see [SECURITY.md](SECURITY.md). When filing a bug 
 
 ### Which injection routes reach Claude Code
 
-The bridge forwards PiG's structured prompt parts (project context files, skills, custom prompt, appended instructions, and custom prompt sections) and drops the rest.
+The bridge forwards PiG's system prompt (after Claude Code's own, unless `provider.systemPromptPreset` is `false`) and its messages whole, as PiG renders them. Any injection route PiG honours therefore reaches Claude Code: `before_agent_start` (`message`, `systemPrompt`, `systemPromptOptions.sections`), `context` and `context_with_system` edits, and `--append-system-prompt` alike. A custom section an extension adds is rendered after PiG's built-in ones.
 
-| Route | Reaches Claude Code |
-|---|---|
-| `before_agent_start` -> `message` | Yes, as literal prompt text in the user turn |
-| `context` editing the last user message | Yes, as literal prompt text |
-| `--append-system-prompt` | Yes, with the appended instructions |
-| `context_with_system` editing the system message | Yes when it wraps PiG's prompt; the turn fails when it replaces one |
-| `before_agent_start` -> `systemPromptOptions.sections` | Yes, one `<name>` block per section (several sections in one system message are written in name order) |
-| `before_agent_start` -> `systemPrompt` | No, dropped |
+Anthropic reads some system prompts as a third-party app's and bills them to Extra Usage with plan limits left, or refuses them with "out of extra usage". PiG 0.9.5's default prompt stays on the plan, both as the preset's append and alone (measured, see [docs/verification.md](docs/verification.md)); text an extension or a context file adds can still trip it. The bridge warns once when a request is billed to Extra Usage with no plan limit reached, and says so in an "out of extra usage" error that no plan limit preceded.
 
-These rows are the TypeScript bridge's measured results (`diag/capture-proxy.mjs`), carried over; this port reproduces the same capture logic, but the request-body measurement was not repeated under PiG.
+### Extensions that add a message to every request
 
-System-prompt edits work by *wrapping*: replacing PiG's prompt leaves the bridge with nothing to match, so it refuses the turn rather than send Claude Code a request missing your context files, skills and custom instructions. The error names the closest known prompt and where it diverged. To add instructions, use `message`, `context`, or a system-message edit that keeps PiG's prompt intact. When the result still contains the built-in system prompt text of Pi or PiG, or the two documentation paths Anthropic looks for, the bridge stops the turn instead of sending it, since Anthropic may bill such requests as Extra Usage. `CLAUDE_BRIDGE_DEBUG=1` writes the full prompt to the bridge log when this happens.
+An extension can add a message from its `context` hook on every request without saving it to PiG's history (a todo list, for example). Claude Code keeps each copy and puts its cache marker on it, but the next request no longer has that copy, so nothing cached after the system prompt can be reused: every request rewrites the whole prompt cache. The bridge warns after three such requests in a row and quotes the message. To fix it, disable the extension, or have it save the message to the session when its content changes.
 
 ### Hooks written for Claude Code
 
-`~/.claude/settings.json` hooks fire inside bridge turns, so a hook injecting Claude-specific guidance duplicates what PiG's extensions already provide. The bridge sets `PI_CODING_AGENT=true` for the Claude Code child; a hook can skip itself on that:
+`~/.claude/settings.json` hooks, and those of Claude Code plugins, fire inside bridge turns, so a hook injecting Claude-specific guidance duplicates what PiG's extensions already provide. Set `provider.disableAllHooks` to turn them off in bridge turns, or `provider.userSettings` to `false` to skip that file altogether. A project's `.claude/settings.json` and `.claude/settings.local.json` are never loaded. The bridge also sets `PI_CODING_AGENT=true` for the Claude Code child; a hook can skip itself on that:
 
 ```sh
 [ -n "$PI_CODING_AGENT" ] && exit 0
 ```
 
-Hooks do not fire on isolated summary queries.
+Hooks do not fire on isolated summary queries (compaction, branch summaries): those load `~/.claude/settings.json` for what authenticates a request (`env`, `apiKeyHelper`) and run in Claude Code's safe mode, without your skills, plugins, hooks or slash commands.
 
 ### Compaction and branch summaries
 
@@ -186,7 +184,9 @@ Claude Code sends a `rate_limit_event` when a usage window changes. The TypeScri
 
 **Files Claude Code edits are not carried across an import.** The edit itself survives in the history as a tool call and result; what is lost is the post-edit file snapshot. `@file` expansions and tool results Claude Code saved to a file *are* carried.
 
-**System prompt changes mid-session may not reach the model.** Project context (AGENTS.md/CLAUDE.md), skills, and extension-written instructions are captured on the first request and reused on resume. This keeps the cached prefix stable, but later changes may not take effect until a rebuild or compaction. Start a new session if updated instructions must take effect immediately.
+**A system prompt change takes a full import.** The prompt PiG renders is part of what a Claude Code session is started with. When it changes between turns (an edited AGENTS.md, a changed tool set, another `systemPromptPreset`), the next turn imports PiG's history into a new session, which costs that turn its prompt cache. A query parked at a tool call keeps the prompt it started with until the turn ends.
+
+**Faster 5-hour quota burn (anthropics/claude-code#97074).** Traffic tagged as coming from the Agent SDK reportedly drains the 5-hour quota about twice as fast per token as interactive Claude Code. The bridge tags its Claude Code children as the SDK does (`CLAUDE_CODE_ENTRYPOINT=sdk-ts`) unless that variable is already set in PiG's environment. Not measured for this port.
 
 **Claude Code's feature flags and experiments are off.** The bridge starts Claude Code with `CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1` (and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which implies it), so the GrowthBook flags and A/B experiments Claude Code evaluates at startup (`tengu_*`, cached in `~/.claude.json`) all take their built-in defaults in bridge sessions. That keeps a client-side experiment (a prompt or tool tweak, a limit, a feature toggle) from changing a session unannounced; a change made on the server side of a model is outside what any client can switch off.
 

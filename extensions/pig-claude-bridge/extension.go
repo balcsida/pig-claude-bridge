@@ -7,14 +7,13 @@ import (
 	"strings"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/askclaude"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/bridge"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/config"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/models"
-	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/promptcapture"
 )
 
 // sdkHost adapts one request's sdk.Context to bridge.Host. It is built fresh in
@@ -43,9 +42,8 @@ func (h sdkHost) SessionID() (string, error) { return h.ctx.SessionManager().Get
 func (h sdkHost) Cwd() string                { return h.ctx.Cwd() }
 
 // AgentDir and ConfigDirName are "" outside a host, as in Extension; a call never fails on them.
-func (h sdkHost) AgentDir() string              { d, _ := sdk.AgentDir(); return d }
-func (h sdkHost) ConfigDirName() string         { d, _ := sdk.ConfigDirName(); return d }
-func (h sdkHost) SystemPrompt() (string, error) { return h.ctx.GetSystemPrompt() }
+func (h sdkHost) AgentDir() string      { d, _ := sdk.AgentDir(); return d }
+func (h sdkHost) ConfigDirName() string { d, _ := sdk.ConfigDirName(); return d }
 
 // Mode is "" when the context is stale (the SDK panics), which no caller treats as the TUI.
 func (h sdkHost) Mode() (mode string) {
@@ -76,51 +74,6 @@ func requestContext(ctx sdk.Context) context.Context {
 		cancel()
 	}()
 	return goCtx
-}
-
-// promptOptions copies systemPromptOptions with the SDK's ordered sections turned
-// into the ordered slice the bridge takes.
-func promptOptions(raw any) map[string]any {
-	src, _ := raw.(map[string]any)
-	if src == nil {
-		return nil
-	}
-	out := make(map[string]any, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	switch s := src["sections"].(type) {
-	case *sdk.SystemPromptSections:
-		if s != nil {
-			out["sections"] = orderedSections(*s)
-		}
-	case sdk.SystemPromptSections:
-		out["sections"] = orderedSections(s)
-	}
-	return out
-}
-
-// beforeAgentStartInput extracts the prompt text and options from the event payload. Under SDK v0.5.3
-// data["systemPrompt"] is a *sdk.SystemPrompt, not a string; a plain string is accepted too.
-func beforeAgentStartInput(data map[string]any) (string, map[string]any) {
-	prompt := ""
-	switch sp := data["systemPrompt"].(type) {
-	case interface{ Get() (string, error) }: // *sdk.SystemPrompt, which tests cannot construct
-		if p, typed := sp.(*sdk.SystemPrompt); !typed || p != nil {
-			prompt, _ = sp.Get()
-		}
-	case string:
-		prompt = sp
-	}
-	return prompt, promptOptions(data["systemPromptOptions"])
-}
-
-func orderedSections(s sdk.SystemPromptSections) []promptcapture.Section {
-	out := make([]promptcapture.Section, len(s))
-	for i, sec := range s {
-		out[i] = promptcapture.Section{Name: sec.Name, Text: sec.Value}
-	}
-	return out
 }
 
 func Extension() *sdk.Extension {
@@ -210,12 +163,11 @@ func Extension() *sdk.Extension {
 			return nil, nil
 		})
 	}
-	forward("before_agent_start", func(h bridge.Host, data map[string]any) {
-		prompt, options := beforeAgentStartInput(data)
-		b.OnBeforeAgentStart(h, prompt, options)
+	forward("before_agent_start", func(_ bridge.Host, data map[string]any) {
+		options, _ := data["systemPromptOptions"].(map[string]any)
+		b.OnBeforeAgentStart(options)
 	})
 	forward("agent_start", func(h bridge.Host, _ map[string]any) { b.OnAgentStart(h) })
-	forward("turn_start", func(h bridge.Host, _ map[string]any) { b.OnTurnStart(h) })
 	forward("session_before_compact", func(h bridge.Host, _ map[string]any) { b.OnSessionBeforeCompact(h) })
 	forward("session_before_tree", func(h bridge.Host, _ map[string]any) { b.OnSessionBeforeTree(h) })
 	forward("session_compact", func(h bridge.Host, data map[string]any) { b.OnSessionCompact(h, compactTag(data)) })

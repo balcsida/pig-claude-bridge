@@ -14,11 +14,12 @@ import (
 	"sync"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/convert"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/mcptools"
+	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/models"
 )
 
 // Goroutines of one query (port of index.ts consumeQuery and the lifecycle around it):
@@ -138,7 +139,6 @@ func resolveMcpTools(piContext map[string]any, excludeToolName string, webTools 
 		customToolNameToSdk[name] = sdkName
 		customToolNameToSdk[strings.ToLower(name)] = sdkName
 		customToolNameToPi[sdkName] = name
-		customToolNameToPi[strings.ToLower(sdkName)] = name
 	}
 	return mcpTools, builtinTools, customToolNameToSdk, customToolNameToPi
 }
@@ -165,6 +165,7 @@ func (b *Bridge) buildMcpServer(tools []map[string]any, q *QueryContext) (*mcpto
 func (b *Bridge) toolCallHandler(q *QueryContext, toolName string) func(ctx context.Context, toolUseID string, args map[string]any) (convert.McpResult, error) {
 	return func(ctx context.Context, toolUseID string, _ map[string]any) (convert.McpResult, error) {
 		q.mu.Lock()
+		q.dispatchedToolCalls[toolUseID] = true
 		if result, ok := q.pendingResults[toolUseID]; ok {
 			delete(q.pendingResults, toolUseID)
 			remaining := len(q.pendingResults)
@@ -211,6 +212,7 @@ func parseRateLimitInfo(m map[string]any) RateLimitInfo {
 		Utilization: num(m["utilization"]), SurpassedThreshold: num(m["surpassedThreshold"]),
 	}
 	info.IsUsingOverage, _ = m["isUsingOverage"].(bool)
+	info.OverageInUse, _ = m["overageInUse"].(bool)
 	if windows := obj(m["unifiedWindows"]); windows != nil {
 		info.UnifiedWindows = map[string]*UsageWindow{}
 		for name, raw := range windows {
@@ -271,6 +273,12 @@ loop:
 		}
 		b.holdForPi(ctx, q, frame)
 		if ctx.Err() != nil || q.isAbandoned() {
+			break
+		}
+		if rejected, err := b.toolCallRejection(q, frame); err != nil {
+			res.Failure = err
+			break
+		} else if rejected {
 			break
 		}
 		b.tapRecording(q, frame)
@@ -355,6 +363,9 @@ func (b *Bridge) consumeFrame(host Host, q *QueryContext, frame map[string]any, 
 			if q.rateLimitRejection != nil {
 				failure = describeRateLimitFailure(*q.rateLimitRejection, failure)
 				q.rateLimitRejection = nil
+			} else if strings.Contains(failure, "out of extra usage") && !models.ExtraUsageByChoice(str(model["id"]), b.longContext) {
+				// Extra Usage off or empty, and no plan window was rejected first.
+				failure += " (" + thirdPartySuspect + ")"
 			}
 			// Only while the turn's stream is open: once ended, turnOutput is the
 			// message pi already recorded.
@@ -672,6 +683,16 @@ func (b *Bridge) drainForAbort(q *QueryContext) {
 // caller takes the fresh-query path instead, where the sync imports pi's current
 // history, this tool result included. reason is what the parked handlers are answered with.
 func (b *Bridge) discardRewrittenQuery(q *QueryContext, reason string) {
+	b.abandonQuery(q, reason, "conversation rewritten", "Conversation replaced")
+	b.clearRewriteMark(q.piSessionID)
+	b.debugf("provider: discarded parked query; its recorded prefix remains available for a fork")
+}
+
+// abandonQuery kills q after committing its progress: nothing of it touches the
+// session or the pi stream afterwards. Parked handlers settle with reason, a queued
+// stdin write fails with stdinError and an open stream ends with streamError,
+// unless the turn already carries an error.
+func (b *Bridge) abandonQuery(q *QueryContext, reason, stdinError, streamError string) {
 	q.mu.Lock()
 	commit := q.commitRecording
 	q.mu.Unlock()
@@ -691,13 +712,10 @@ func (b *Bridge) discardRewrittenQuery(q *QueryContext, reason string) {
 	b.mu.Lock()
 	// Leaving the routing set stops this result coming straight back here.
 	delete(b.contexts, q)
-	if q.piSessionID != "" {
-		delete(b.historyRewritten, q.piSessionID)
-	}
 	b.mu.Unlock()
 
 	if ps != nil {
-		ps.Fail(errors.New("conversation rewritten"))
+		ps.Fail(errors.New(stdinError))
 	}
 	// Settle the parked handlers before killing the CLI: one left awaiting a dead
 	// subprocess never settles.
@@ -707,11 +725,100 @@ func (b *Bridge) discardRewrittenQuery(q *QueryContext, reason string) {
 	q.mu.Lock()
 	if q.currentPiStream != nil && q.turnOutput != nil {
 		q.turnOutput["stopReason"] = "error"
-		q.turnOutput["errorMessage"] = "Conversation replaced"
+		q.turnOutput["errorMessage"] = streamError
 		q.endStreamLocked(map[string]any{"type": "error", "reason": "error", "error": deepCopy(q.turnOutput)})
 	}
 	q.mu.Unlock()
-	b.debugf("provider: discarded parked query; its recorded prefix remains available for a fork")
+}
+
+// rejectedToolCall is the error of a query that ended on a tool call Claude Code
+// rejected while pi was running it.
+type rejectedToolCall struct {
+	toolCallID string
+	err        string
+}
+
+// answersPiCall reports whether Claude Code's tool_result for id is the result pi
+// holds for that call: one our MCP handler was called for, or a web call, which
+// Claude Code runs itself.
+func (q *QueryContext) answersPiCall(id string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, web := q.hiddenWebCalls[id]
+	return q.dispatchedToolCalls[id] || web
+}
+
+// toolCallRejection handles Claude Code's own tool_result for a call pi was given
+// that never reached our MCP handler: Claude Code rejected it (a permission rule, a
+// hook, input that is not JSON), and would go on without pi's result, or retry a
+// tool pi already ran (pi-claude-bridge #218). The query ends with that error; when
+// pi is still running the tool, its next provider call takes the error from
+// rejectedToolCalls. It never matches an unserved tool name (pi never gets that id),
+// a web call, or what Claude Code writes for a dispatched call on interrupt.
+func (b *Bridge) toolCallRejection(q *QueryContext, frame map[string]any) (rejected bool, err error) {
+	if str(frame["type"]) != "user" || !topLevel(frame) {
+		return false, nil
+	}
+	var result map[string]any
+	for _, raw := range list(obj(frame["message"])["content"]) {
+		block := obj(raw)
+		if id := str(block["tool_use_id"]); block["type"] == "tool_result" && q.ownsTurnToolCall(id) && !q.answersPiCall(id) {
+			result = block
+			break
+		}
+	}
+	if result == nil {
+		return false, nil
+	}
+	id := str(result["tool_use_id"])
+	q.mu.Lock()
+	name := ""
+	for _, step := range q.assistantSteps {
+		for _, raw := range step.content {
+			if block := obj(raw); block["type"] == "toolCall" && str(block["id"]) == id {
+				name = str(block["name"])
+			}
+		}
+	}
+	running := q.currentPiStream == nil
+	beforePi := false
+	if q.turnOutput != nil {
+		for _, raw := range list(q.turnOutput["content"]) {
+			beforePi = beforePi || str(obj(raw)["id"]) == id
+		}
+	}
+	q.mu.Unlock()
+	if name == "" {
+		return false, fmt.Errorf("Claude Code answered tool call %s, but its assistant message never arrived", id)
+	}
+	when := "after pi ran it"
+	switch {
+	case running:
+		when = "after pi had started running it"
+	case beforePi:
+		when = "before pi started running it"
+	}
+	reason, _ := json.Marshal(strings.TrimSpace(toolResultText(result["content"])))
+	message := fmt.Sprintf("Claude Code rejected pi's tool call %q %s. Claude Code said: %s", name, when, reason)
+	b.debugf("consumeQuery: Claude Code rejected tool call [%s] %s, ending the query", id, when)
+	if running {
+		b.mu.Lock()
+		b.rejectedToolCalls[q.piSessionID] = rejectedToolCall{toolCallID: id, err: message}
+		b.mu.Unlock()
+	}
+	// Stops Claude Code before pi sees the error, so it cannot send another request
+	// during teardown; an open stream fails with its blocks kept.
+	b.abandonQuery(q, message, "tool call rejected", message)
+	return true, nil
+}
+
+// takeRejectedToolCall removes and returns the rejection left for piSessionID.
+func (b *Bridge) takeRejectedToolCall(piSessionID string) (rejectedToolCall, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r, ok := b.rejectedToolCalls[piSessionID]
+	delete(b.rejectedToolCalls, piSessionID)
+	return r, ok
 }
 
 func newUUID() string {

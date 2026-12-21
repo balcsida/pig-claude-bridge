@@ -37,7 +37,8 @@ type RuntimeModel struct {
 var datedAlias = regexp.MustCompile(`-20\d{6}$`)
 
 // familyOrder is the display tier: flagship families first, unknown families last.
-var familyOrder = []string{"fable", "mythos", "opus", "sonnet", "haiku"}
+// Mythos comes last: requests fail on accounts without access to it.
+var familyOrder = []string{"fable", "opus", "sonnet", "haiku", "mythos"}
 
 // measuredOneM holds the [1m] ids verified to serve 1M on every plan. A new
 // model serves 200K until someone measures it and adds it here. Known
@@ -171,6 +172,18 @@ func ResolveClaudeCodeRuntimeModel(modelID string, s LongContextSettings) Runtim
 		return RuntimeModel{modelID + "[1m]", oneMContext}
 	}
 	return RuntimeModel{modelID, twoHundredKContext}
+}
+
+// ExtraUsageByChoice reports whether the model runs at 1M only because the user chose
+// to pay for it through Extra Usage, so its requests bill there with the plan limit
+// not reached.
+func ExtraUsageByChoice(modelID string, s LongContextSettings) bool {
+	gate, ok := planGatedOneM[modelID]
+	if !ok || !s.LongContextExtraUsage || slices.Contains(s.ForceTwoHundredK, modelID) {
+		return false
+	}
+	s.LongContextExtraUsage = false
+	return !gate(s)
 }
 
 // ClaudeCodeModelID returns the id to request from Claude Code.

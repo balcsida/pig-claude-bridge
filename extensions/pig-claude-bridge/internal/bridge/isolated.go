@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/convert"
@@ -65,6 +65,9 @@ func (b *Bridge) runIsolatedSummary(ctx context.Context, host Host, model, piCon
 		}
 	}()
 
+	if ctx.Err() != nil { // cancelled before it started: no Claude Code is launched
+		return aborted()
+	}
 	// PiG delivers the summarization prompt folded into a leading system message
 	// (issue #106): restore the prompt and tools fields; the prompt still reaches
 	// Claude Code as its system prompt.
@@ -114,10 +117,17 @@ func (b *Bridge) runIsolatedSummary(ctx context.Context, host Host, model, piCon
 	opts := ccproto.Options{
 		Executable: exe, Cwd: cwd, Env: env, Model: cliModel, Effort: effort, ThinkingDisabled: thinkingOff, MaxTurns: 1,
 		Tools: tools, ToolsSet: true, AllowedTools: allowedTools,
-		SettingSourcesSet: true, Skills: []string{},
+		// User settings as on the provider path (auth through env and apiKeyHelper, model
+		// routing), but none of the user's customizations: this is a one-off call with the
+		// caller's own prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and
+		// custom output styles; outputStyle covers the built-in ones; --disable-slash-commands
+		// keeps a prompt that starts with "/" literal (pi-claude-bridge #284). Pinned by
+		// TestSafeModeKeepsSettingsEnvAndDropsCustomizations.
+		SettingSourcesSet: true, SettingSources: b.deps.Config.Provider.SettingSources(), Skills: []string{},
 		SystemPrompt: str(piContext["systemPrompt"]), SystemPromptSet: true,
 		StrictMcpConfig: true, NoSessionPersistence: true,
-		Settings: map[string]any{"autoMemoryEnabled": false}, DebugFile: debugFile,
+		Settings: map[string]any{"outputStyle": "default"}, DebugFile: debugFile,
+		ExtraArgs: []ccproto.ExtraArg{{Key: "safe-mode"}, {Key: "disable-slash-commands"}},
 	}
 	// The process lives no longer than this call, so the call's abort also stops its start-up.
 	runCtx, cancelRun := context.WithCancel(ctx)
@@ -153,6 +163,7 @@ func (b *Bridge) runIsolatedSummary(ctx context.Context, host Host, model, piCon
 	}()
 
 	var assistantText, finalText, errorText string
+	var usage map[string]any
 	gotResult := false
 	frames := client.Frames()
 loop:
@@ -192,6 +203,7 @@ loop:
 			}
 			gotResult = true
 			b.logServedContextWindow("compact summary", frame, model)
+			usage = obj(frame["usage"])
 			if failure, failed := resultErrorText(frame); failed {
 				errorText = failure
 			} else if frame["subtype"] == "success" {
@@ -218,5 +230,11 @@ loop:
 		return fail(errorText)
 	}
 	b.debugf("compact summary: done textLen=%d", len([]rune(text)))
-	return map[string]any{"type": "done", "reason": "stop", "message": newAssistantOutput(model, text, "stop", "")}
+	output := newAssistantOutput(model, text, "stop", "")
+	if usage != nil { // a one-off call costs tokens too
+		// Not recordUsage: its "usage:" debug line is how a turn's prompt size is read from the log.
+		updateUsage(output, parseSdkUsage(usage), model)
+		b.debugf("compact summary: tokens %v", output["usage"])
+	}
+	return map[string]any{"type": "done", "reason": "stop", "message": output}
 }

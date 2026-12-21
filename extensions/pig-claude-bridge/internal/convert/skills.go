@@ -9,27 +9,10 @@ const (
 
 var xmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
 
-// RenderSkillsBlock renders the skills Pi would put in its prompt. readTool is
-// "mcp", "native" or "none"; "none" and a list with no visible skill render nothing.
-func RenderSkillsBlock(skills []map[string]any, readTool string) (string, bool) {
-	if readTool == "none" || len(skills) == 0 {
-		return "", false
-	}
-	block := strings.TrimSpace(formatSkillsForPrompt(skills))
-	if block == "" {
-		return "", false
-	}
-	if readTool == "mcp" {
-		return RewriteSkillsBlock(block), true
-	}
-	return block, true
-}
-
-// RewriteSkillsBlock names the MCP read tool in a rendered skills block.
-func RewriteSkillsBlock(block string) string {
-	return strings.Replace(block,
-		"Use the read tool to load a skill's file",
-		"Use the read tool ("+MCPToolPrefix+"read) to load a skill's file", 1)
+// RenderSkillsBlock renders the skills Pi would put in its prompt, for AskClaude,
+// whose Claude Code reads a skill's file with its own Read tool. "" when no skill is visible.
+func RenderSkillsBlock(skills []map[string]any) string {
+	return strings.TrimSpace(formatSkillsForPrompt(skills))
 }
 
 // formatSkillsForPrompt is pi-coding-agent's formatSkillsForPrompt with the

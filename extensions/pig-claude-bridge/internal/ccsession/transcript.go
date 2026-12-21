@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -114,10 +115,33 @@ func ReadTranscript(sessionID, projectPath, claudeDir string) ([]Record, error) 
 }
 
 // FindBoundary is the index of the record with uuid, or of the queued_command
-// attachment replaying the input with that uuid; -1 when absent.
+// attachment replaying the input with that uuid; -1 when absent. Claude Code sends
+// each block of a multi-block record (a non-streaming retry's reply) as its own
+// message, under the record's uuid with the last 12 hex digits replaced by the
+// block index; such a uuid resolves to its record (pi-claude-bridge #290).
 func FindBoundary(records []Record, uuid string) int {
 	for i, r := range records {
 		if r.UUID == uuid || (r.Type == "attachment" && r.AttachmentType == "queued_command" && r.SourceUUID == uuid) {
+			return i
+		}
+	}
+	if len(uuid) != 36 {
+		return -1
+	}
+	block, err := strconv.ParseInt(uuid[24:], 16, 64)
+	if err != nil {
+		return -1
+	}
+	for i, r := range records {
+		if !strings.HasPrefix(r.UUID, uuid[:24]) {
+			continue
+		}
+		var rec struct {
+			Message struct {
+				Content []json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(r.Raw, &rec) == nil && int64(len(rec.Message.Content)) > block {
 			return i
 		}
 	}
@@ -181,14 +205,23 @@ func ResolveCut(records []Record, uuid string) (Cut, error) {
 	if !path[resolved] {
 		return Cut{}, fmt.Errorf("cut boundary %s is not on the primary parent chain", resolved)
 	}
+	// A second attachment on the same prompt is a sibling, not a child, so it stays in
+	// the cut (pi-claude-bridge #327; not seen in real transcripts). Only a record on
+	// the primary chain moves the uuid the suffix links to. Attachments only: an
+	// off-path system record there is metadata, not cut content.
+	kept := map[string]bool{resolved: true}
 	end := index
 	for i := index + 1; i < len(records); i++ {
 		r := records[i]
 		if r.Type == "user" || r.Type == "assistant" || r.AttachmentType == "queued_command" {
 			break
 		}
-		if r.chainEntry() && path[r.UUID] && r.ParentUUID == resolved {
-			resolved, end = r.UUID, i
+		if r.chainEntry() && r.Type == "attachment" && !r.parentNull && kept[r.ParentUUID] {
+			kept[r.UUID] = true
+			end = i
+			if path[r.UUID] {
+				resolved = r.UUID
+			}
 		}
 	}
 	return Cut{UUID: resolved, Index: end}, nil
@@ -221,6 +254,10 @@ func ToolResultBlocks(records []Record) map[string]json.RawMessage {
 func SavePrefixSession(s *Session, prefix []Record, parentUUID string) (int, error) {
 	var out [][]byte
 	for _, r := range prefix {
+		// A copied checkpoint can make Claude Code resume another branch and skip the suffix (pi-claude-bridge #297).
+		if r.Type == "last-prompt" {
+			continue
+		}
 		line, err := withField(r.Raw, "sessionId", s.sessionID)
 		if err != nil {
 			return 0, fmt.Errorf("ccsession: save prefix: %w", err)

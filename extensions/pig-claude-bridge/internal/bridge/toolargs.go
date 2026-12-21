@@ -5,13 +5,12 @@ import (
 	"strings"
 )
 
-// piToolNameFor maps a Claude Code tool name to pi's, trying the lower-cased name
-// second. ok is false for a tool the bridge does not serve.
+// piToolNameFor maps a Claude Code tool name to pi's. ok is false for a tool the
+// bridge does not serve. Names match exactly: Claude Code dispatches only the name
+// we serve, so a served name in the wrong case is not served either
+// (pi-claude-bridge #218).
 func piToolNameFor(name string, customToolNameToPi map[string]string) (string, bool) {
-	if pi, ok := customToolNameToPi[name]; ok {
-		return pi, true
-	}
-	pi, ok := customToolNameToPi[strings.ToLower(name)]
+	pi, ok := customToolNameToPi[name]
 	return pi, ok
 }
 

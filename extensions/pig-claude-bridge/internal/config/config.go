@@ -40,8 +40,15 @@ type AskClaudeConfig struct {
 }
 
 type ProviderConfig struct {
-	StrictMcpConfig            *bool   `json:"strictMcpConfig,omitempty"`
-	AutoMemoryEnabled          *bool   `json:"autoMemoryEnabled,omitempty"`
+	StrictMcpConfig   *bool `json:"strictMcpConfig,omitempty"`
+	AutoMemoryEnabled *bool `json:"autoMemoryEnabled,omitempty"`
+	// UserSettings false keeps Claude Code from reading ~/.claude/settings.json: no hooks,
+	// plugins, env or apiKeyHelper from it. Subscription (OAuth) logins are unaffected;
+	// Bedrock and Vertex users need the file's env or apiKeyHelper.
+	UserSettings *bool `json:"userSettings,omitempty"`
+	// DisableAllHooks stops Claude Code from running the hooks of ~/.claude/settings.json and
+	// of its plugins inside bridge turns, for setups where a PiG extension runs them instead.
+	DisableAllHooks            *bool   `json:"disableAllHooks,omitempty"`
 	PathToClaudeCodeExecutable *string `json:"pathToClaudeCodeExecutable,omitempty"`
 	// Plan is the subscription tier ("pro" | "max" | "ultra" | "team" | "enterprise"). Every plan
 	// but "pro" enables Opus 4.6 at 1M context. Unset, the extension asks `claude auth status` at load.
@@ -58,6 +65,15 @@ type ProviderConfig struct {
 	// them itself; PiG sees each call as a call of a PiG tool of the same name, which the
 	// extension registers and which returns what Claude Code answered.
 	WebTools *bool `json:"webTools,omitempty"`
+	// SystemPromptPreset false sends PiG's prompt as the whole system prompt. Unset
+	// (the file's "claude_code" or no key), Claude Code's own preset goes in front with
+	// PiG's whole prompt appended. The file's false and null both load as false.
+	SystemPromptPreset *bool `json:"systemPromptPreset,omitempty"`
+}
+
+// PresetOn reports whether Claude Code's own system prompt precedes PiG's.
+func (p *ProviderConfig) PresetOn() bool {
+	return p == nil || p.SystemPromptPreset == nil || *p.SystemPromptPreset
 }
 
 // WebToolNames are the Claude Code tools provider.webTools turns on, empty when it is
@@ -80,7 +96,20 @@ func ClaudeCodeSettings(p *ProviderConfig) map[string]any {
 	if p != nil && p.AutoMemoryEnabled != nil {
 		enabled = *p.AutoMemoryEnabled
 	}
-	return map[string]any{"autoMemoryEnabled": enabled}
+	settings := map[string]any{"autoMemoryEnabled": enabled}
+	if p != nil && p.DisableAllHooks != nil && *p.DisableAllHooks {
+		settings["disableAllHooks"] = true
+	}
+	return settings
+}
+
+// SettingSources are the Claude Code setting sources a query loads: the user's own
+// settings unless provider.userSettings is false. Project settings are never loaded.
+func (p *ProviderConfig) SettingSources() []string {
+	if p != nil && p.UserSettings != nil && !*p.UserSettings {
+		return []string{}
+	}
+	return []string{"user"}
 }
 
 // Load reads the global file. There is no project config (pi-claude-bridge #198): a
@@ -124,6 +153,8 @@ func decodeValidKeys(data []byte, cfg *Config) error {
 			if json.Unmarshal(v, &keys) == nil {
 				if section.key == "askClaude" {
 					failClosed(keys)
+				} else if problem := normalizePreset(keys); problem != "" {
+					cfg.Problems = append(cfg.Problems, problem)
 				}
 				decodeKeys(keys, section.dst)
 			}
@@ -144,6 +175,26 @@ func failClosed(keys map[string]json.RawMessage) {
 	if v, ok := keys["defaultMode"]; ok && string(v) != "null" && json.Unmarshal(v, &str) != nil {
 		keys["defaultMode"] = json.RawMessage(`"invalid"`)
 	}
+}
+
+// normalizePreset turns provider.systemPromptPreset into the bool the config holds:
+// "claude_code" is on (the key is dropped), false and null are off. Any other value
+// is reported and counts as on, where the TypeScript refuses to start.
+func normalizePreset(keys map[string]json.RawMessage) (problem string) {
+	v, ok := keys["systemPromptPreset"]
+	if !ok {
+		return ""
+	}
+	switch string(bytes.TrimSpace(v)) {
+	case "false", "null":
+		keys["systemPromptPreset"] = json.RawMessage("false")
+		return ""
+	case `"claude_code"`:
+	default:
+		problem = fmt.Sprintf(`claude-bridge: provider.systemPromptPreset must be "claude_code" or unset (on), or false/null (off), got %s; using "claude_code"`, v)
+	}
+	delete(keys, "systemPromptPreset")
+	return problem
 }
 
 // decodeKeys unmarshals each key into dst only if it names a field exactly and decodes

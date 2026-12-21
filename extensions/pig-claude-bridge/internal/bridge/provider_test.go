@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccsession"
@@ -29,7 +29,6 @@ type fakeHost struct {
 	notices   []string
 	sessionID string
 	cwd       string
-	prompt    string
 	mode      string
 }
 
@@ -43,18 +42,6 @@ func (h *fakeHost) Cwd() string                { return h.cwd }
 func (h *fakeHost) AgentDir() string           { return "" }
 func (h *fakeHost) ConfigDirName() string      { return ".pig" }
 func (h *fakeHost) Mode() string               { return h.mode }
-func (h *fakeHost) SystemPrompt() (string, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.prompt, nil
-}
-
-func (h *fakeHost) setPrompt(p string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.prompt = p
-}
-
 func (h *fakeHost) noticeList() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -441,6 +428,30 @@ func firstPrompt(t *testing.T, s *spawn) string {
 	return str(obj(blocks[0])["text"])
 }
 
+// inlinePrompt is the prompt the sync wrote into s's session file for Claude Code to
+// resume (pi-claude-bridge #274): the file's last user record, with nothing sent on stdin.
+func (h *providerHarness) inlinePrompt(s *spawn) string {
+	h.t.Helper()
+	if !s.opts.ResumeInterruptedTurn || len(s.client.writes()) != 0 {
+		h.t.Fatalf("not an inline resume: ResumeInterruptedTurn=%t, stdin writes=%d", s.opts.ResumeInterruptedTurn, len(s.client.writes()))
+	}
+	data, err := os.ReadFile(h.sessionFile(s.opts.Resume, s.opts.Cwd))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	prompt := ""
+	for line := range strings.Lines(string(data)) {
+		var record struct {
+			Type    string
+			Message struct{ Content any }
+		}
+		if json.Unmarshal([]byte(line), &record) == nil && record.Type == "user" {
+			prompt, _ = record.Message.Content.(string)
+		}
+	}
+	return prompt
+}
+
 // sessionFile is where Claude Code's session id lives for cwd.
 func (h *providerHarness) sessionFile(id, cwd string) string {
 	return ccsession.SessionPath(h.claudeDir, cwd, id)
@@ -463,12 +474,11 @@ func TestStreamSimpleBuildsProviderOptions(t *testing.T) {
 	cwd := t.TempDir()
 	h.host.cwd, h.host.sessionID = cwd, "pi-options"
 	h.b.OnSessionStart(h.host, "startup", "")
-	h.b.OnBeforeAgentStart(h.host, "SYSTEM", map[string]any{"appendSystemPrompt": "APPEND"})
 	h.script(answers("cc-options", "ok"))
 	model := map[string]any{"api": "anthropic-messages", "provider": "anthropic", "id": "claude-opus-5-5"}
 
 	stream, err := h.b.StreamSimple(context.Background(), h.host, model,
-		map[string]any{"systemPrompt": "SYSTEM", "messages": msgs(userMsg("hi")), "tools": []any{readTool}},
+		map[string]any{"systemPrompt": "APPEND", "messages": msgs(userMsg("hi")), "tools": []any{readTool}},
 		map[string]any{"sessionId": "pi-options", "reasoning": "high"})
 	if err != nil {
 		t.Fatal(err)
@@ -677,12 +687,12 @@ func TestOrphanResultThroughTheProvider(t *testing.T) {
 
 	t.Run("after a restart, starts a fresh query that answers the turn", func(t *testing.T) {
 		h := newProviderHarness(t, nil)
-		h.script(answersPrompt("cc-resumed", "answer after restart"))
+		h.script(answers("cc-resumed", "answer after restart"))
 		reply := finalOf(t, h.call(context.Background(), "pi-restarted", msgs(userMsg("read a"), toolCallMsg("toolu_1"), toolResultMsg("toolu_1"))))
 		if len(h.spawns()) != 1 {
 			t.Fatalf("spawns = %d, the result carries the turn into a fresh query", len(h.spawns()))
 		}
-		if got := firstPrompt(t, h.lastSpawn()); !strings.Contains(got, "interrupted and resumed") {
+		if got := h.inlinePrompt(h.lastSpawn()); !strings.Contains(got, "interrupted and resumed") {
 			t.Fatalf("prompt = %q", got)
 		}
 		if replyText(reply) != "answer after restart" {
@@ -693,12 +703,12 @@ func TestOrphanResultThroughTheProvider(t *testing.T) {
 	t.Run("after compaction rewrote the history, tells Claude Code its context was compacted", func(t *testing.T) {
 		h := newProviderHarness(t, nil)
 		h.b.markRebuildForSession("pi-compacted", "session_compact:overflow")
-		h.script(answersPrompt("cc-rebuilt", "continued"))
+		h.script(answers("cc-rebuilt", "continued"))
 		finalOf(t, h.call(context.Background(), "pi-compacted", msgs(userMsg("read a"), toolCallMsg("toolu_7"), toolResultMsg("toolu_7"))))
 		if len(h.spawns()) != 1 {
 			t.Fatalf("spawns = %d", len(h.spawns()))
 		}
-		if got := firstPrompt(t, h.lastSpawn()); !strings.Contains(got, "context was compacted") {
+		if got := h.inlinePrompt(h.lastSpawn()); !strings.Contains(got, "context was compacted") {
 			t.Fatalf("prompt = %q", got)
 		}
 		if h.b.historyRewrittenFor("pi-compacted") {
@@ -1135,44 +1145,71 @@ type panickingHost struct{ *fakeHost }
 
 func (panickingHost) Notify(string, string) { panic("host exploded") }
 
-// --- unit-transcript-replay-order.mjs (the provider-level part) ---
+// --- unit-system-prompt-provider.mjs ---
 
-func TestTranscriptContextResolvesAgainstTheRecordedPrompt(t *testing.T) {
-	transcript := func(sections map[string]any) []map[string]any {
-		return msgs(
-			map[string]any{"role": "system", "content": "", "timestamp": 0, "toolsAdded": []any{map[string]any{"name": "read", "description": "", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}}},
-			map[string]any{"role": "system", "content": "", "timestamp": 0, "sections": sections},
-			map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "go"}}, "timestamp": 0},
-		)
+// PiG's whole prompt reaches Claude Code as PiG renders it: after Claude Code's own
+// preset by default, alone with provider.systemPromptPreset off (pi-claude-bridge #262).
+func TestTheWholeSystemPromptIsForwarded(t *testing.T) {
+	transcript := msgs(
+		map[string]any{"role": "system", "content": "", "timestamp": 0, "toolsAdded": []any{map[string]any{"name": "read", "description": "", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}}},
+		map[string]any{"role": "system", "content": "", "timestamp": 0, "sections": map[string]any{"preamble": "P", "tools": "T", "cwd": "/w"}},
+		map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "go"}}, "timestamp": 0},
+	)
+	spawned := func(t *testing.T, mutate func(*Deps), sessionID string, prompt string) (*providerHarness, ccproto.Options) {
+		h := newProviderHarness(t, mutate)
+		h.script(answersPrompt("cc-"+sessionID, "ok"))
+		piContext := map[string]any{"messages": transcript}
+		if prompt != "" {
+			piContext = map[string]any{"systemPrompt": prompt, "messages": msgs(userMsg("go"))}
+		}
+		stream, _ := h.b.StreamSimple(context.Background(), h.host, testModel, piContext, map[string]any{"sessionId": sessionID})
+		if reply := finalOf(t, stream); reply["stopReason"] != "stop" {
+			t.Fatalf("reply = %v", reply)
+		}
+		return h, h.lastSpawn().opts
 	}
-	sections := map[string]any{"preamble": "P", "tools": "T", "cwd": "/w"}
 
-	t.Run("the replayed prompt is the capture key, so the turn starts", func(t *testing.T) {
-		h := newProviderHarness(t, nil)
-		h.host.setPrompt("P\n\nT\n\n/w")
-		h.b.OnAgentStart(h.host)
-		h.script(answersPrompt("cc-transcript", "ok"))
-		stream, _ := h.b.StreamSimple(context.Background(), h.host, testModel, map[string]any{"messages": transcript(sections)}, map[string]any{"sessionId": "pi-transcript"})
-		reply := finalOf(t, stream)
-		if len(h.spawns()) != 1 {
-			t.Fatalf("spawns = %d, reply = %v", len(h.spawns()), reply)
+	t.Run("the replayed transcript prompt is the preset's append, with no hook recording it", func(t *testing.T) {
+		h, o := spawned(t, nil, "pi-transcript", "")
+		if o.AppendSystemPrompt != "P\n\nT\n\n/w" || o.SystemPromptSet {
+			t.Fatalf("append = %q, plain = %t", o.AppendSystemPrompt, o.SystemPromptSet)
 		}
 		if got := firstPrompt(t, h.lastSpawn()); got != "go" {
 			t.Fatalf("prompt = %q", got)
 		}
-		if len(h.lastSpawn().opts.SDKMcpServers) != 1 {
+		if len(o.SDKMcpServers) != 1 {
 			t.Fatal("the transcript's tool set must reach the MCP server")
 		}
 	})
 
-	t.Run("a prompt no boundary recorded fails the turn", func(t *testing.T) {
+	t.Run("with the preset off it is the whole system prompt", func(t *testing.T) {
+		off := false
+		_, o := spawned(t, func(d *Deps) { d.Config.Provider.SystemPromptPreset = &off }, "pi-plain", "")
+		if !o.SystemPromptSet || o.SystemPrompt != "P\n\nT\n\n/w" || o.AppendSystemPrompt != "" {
+			t.Fatalf("plain = %t %q, append = %q", o.SystemPromptSet, o.SystemPrompt, o.AppendSystemPrompt)
+		}
+	})
+
+	t.Run("a changed prompt, or the preset switched, imports the session anew", func(t *testing.T) {
 		h := newProviderHarness(t, nil)
-		h.host.setPrompt("P\n\n/w")
-		h.b.OnAgentStart(h.host)
-		stream, _ := h.b.StreamSimple(context.Background(), h.host, testModel, map[string]any{"messages": transcript(sections)}, map[string]any{"sessionId": "pi-transcript"})
-		reply := finalOf(t, stream)
-		if reply["stopReason"] != "error" || !strings.Contains(str(reply["errorMessage"]), "prompt-capture: no capture") || len(h.spawns()) != 0 {
-			t.Fatalf("reply = %v", reply)
+		turn := func(prompt string, history ...map[string]any) string {
+			h.script(answersPrompt("cc-digest", "ok"))
+			stream, _ := h.b.StreamSimple(context.Background(), h.host, testModel, map[string]any{"systemPrompt": prompt, "messages": msgs(history...)}, map[string]any{"sessionId": "pi-digest"})
+			finalOf(t, stream)
+			h.waitLive(0)
+			return h.b.sessionStateFor("pi-digest").PromptDigest
+		}
+		first := turn("A", userMsg("one"))
+		if same := turn("A", userMsg("one"), sayMsg("ok"), userMsg("two")); same != first {
+			t.Fatal("an unchanged prompt changed the digest")
+		}
+		if changed := turn("B", userMsg("one"), sayMsg("ok"), userMsg("two"), sayMsg("ok"), userMsg("three")); changed == first {
+			t.Fatal("a changed prompt kept the digest")
+		}
+		off := false
+		h.b.deps.Config.Provider.SystemPromptPreset = &off
+		if plain := turn("A", userMsg("one")); plain == first {
+			t.Fatal("switching the preset off kept the digest")
 		}
 	})
 }
@@ -1221,7 +1258,6 @@ func TestFastModeReachesClaudeCodeSettingsAndTogglesPerTurn(t *testing.T) {
 	cwd := t.TempDir()
 	h.host.cwd, h.host.sessionID = cwd, "pi-fast"
 	h.b.OnSessionStart(h.host, "startup", "")
-	h.b.OnBeforeAgentStart(h.host, "SYSTEM", nil)
 	model := map[string]any{"api": "anthropic-messages", "provider": "anthropic", "id": "claude-opus-5-5"}
 	turn := func(id string, history ...map[string]any) any {
 		h.script(answers(id, "ok"))

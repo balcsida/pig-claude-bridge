@@ -106,10 +106,14 @@ func initLiveEnv() (root, work, logs string, err error) {
 			return "", "", "", err
 		}
 	}
-	settings := filepath.Join(agentDir, "settings.json")
-	if _, statErr := os.Stat(settings); statErr != nil {
-		if err := os.WriteFile(settings, []byte(`{"defaultProvider":"claude-bridge","defaultModel":"claude-haiku-4-5"}`+"\n"), 0o644); err != nil {
-			return "", "", "", err
+	for name, content := range map[string]string{
+		"settings.json":      `{"defaultProvider":"claude-bridge","defaultModel":"claude-haiku-4-5"}` + "\n",
+		"claude-bridge.json": bridgeConfig("{}"),
+	} {
+		if _, statErr := os.Stat(filepath.Join(agentDir, name)); statErr != nil {
+			if err := os.WriteFile(filepath.Join(agentDir, name), []byte(content), 0o644); err != nil {
+				return "", "", "", err
+			}
 		}
 	}
 	return root, work, logs, probeClaudeDir()

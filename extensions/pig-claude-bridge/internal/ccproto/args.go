@@ -22,6 +22,10 @@ var CCChildEnv = map[string]string{
 	// you in a while..." after 5 assistant messages with no visible text. PiG decides what the model is
 	// told; the message is not in PiG's history and the user never sees it.
 	"CLAUDE_CODE_SILENT_TURN_REMINDER": "0",
+	// On Haiku 5.5, Sonnet 4.6 and older models, Claude Code adds a "<total_tokens>N tokens left" line
+	// to the system prompt and a countdown after every prompt and tool result: a task budget PiG never
+	// set. Pinned by TestTotalTokensReminderOffDropsTheTokenCountdown.
+	"CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
 	// Claude Code cuts MCP tool descriptions mid-sentence at 4096 chars; 16384 is its own larger limit.
 	"CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "16384",
 	// A resumed session that ends at a tool result reads to Claude Code as an interrupted turn, and behind
@@ -38,7 +42,7 @@ var CCChildEnv = map[string]string{
 // EnvAddedAfterSnapshot lists the CCChildEnv keys that testdata/sdk-argv-snapshot.json (recorded at
 // pi-claude-bridge 6aa276a) does not have: added upstream later (f502f5d, 2edde93) or by this port
 // (CLAUDE_CODE_DISABLE_FEATURE_FLAGS). Snapshot tests set them aside; TestBuildEnv pins their values.
-var EnvAddedAfterSnapshot = []string{"CLAUDE_CODE_SILENT_TURN_REMINDER", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH",
+var EnvAddedAfterSnapshot = []string{"CLAUDE_CODE_SILENT_TURN_REMINDER", "CLAUDE_CODE_TOTAL_TOKENS_REMINDER", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH",
 	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_CODE_DISABLE_FEATURE_FLAGS"}
 
 // parentSessionVars are set by Claude Code on its own child processes, or exported by that parent. When PiG
@@ -91,7 +95,11 @@ type Options struct {
 	SystemPrompt                          string // sent in initialize as a one-element array when SystemPromptSet
 	SystemPromptSet                       bool
 	Skills                                []string // nil is omitted from initialize; non-nil (even empty) is sent
-	ExtraArgs                             []ExtraArg
+	// ResumeInterruptedTurn makes Claude Code answer the user prompt the resumed session file ends
+	// with, instead of waiting for one on stdin (pi-claude-bridge #274), and read initialize before
+	// it starts, so the turn has the SDK MCP tools (--await-initialize, #306).
+	ResumeInterruptedTurn bool
+	ExtraArgs             []ExtraArg
 }
 
 // sdkOption mirrors the SDK helper Oy: two tokens, or one k=v token when the value is longer than "-" and starts with "-".
@@ -158,6 +166,9 @@ func BuildArgs(o Options) []string {
 	if o.NoSessionPersistence {
 		args = append(args, "--no-session-persistence")
 	}
+	if o.ResumeInterruptedTurn {
+		args = append(args, "--await-initialize")
+	}
 	for _, e := range o.ExtraArgs {
 		if e.Value == nil {
 			args = append(args, "--"+e.Key)
@@ -188,7 +199,9 @@ func settingsJSON(settings map[string]any) string {
 // empty one is how a caller unsets an exported variable for Claude Code (cc-child.ts ccChildEnv).
 // Later entries win over earlier duplicates in the returned slice (execve semantics for the consumer).
 func BuildEnv(base []string, o Options) []string {
-	strip := map[string]bool{"NODE_OPTIONS": true, "DEBUG": true, "TRACEPARENT": true, "TRACESTATE": true}
+	strip := map[string]bool{"NODE_OPTIONS": true, "DEBUG": true, "TRACEPARENT": true, "TRACESTATE": true,
+		// Only ResumeInterruptedTurn decides whether, and how, Claude Code resumes a turn.
+		"CLAUDE_CODE_RESUME_INTERRUPTED_TURN": true, "CLAUDE_CODE_RESUME_PROMPT": true}
 	if slices.ContainsFunc(base, func(kv string) bool {
 		k, v, _ := strings.Cut(kv, "=")
 		return k == "CLAUDECODE" && v != ""
@@ -241,6 +254,10 @@ func BuildEnv(base []string, o Options) []string {
 	sort.Strings(keys)
 	for _, k := range keys {
 		env = append(env, k+"="+CCChildEnv[k])
+	}
+	if o.ResumeInterruptedTurn {
+		// CCChildEnv ages every interrupted turn out (#145); lifted only for the turn we want resumed.
+		env = append(env, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=0")
 	}
 	return append(env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "PI_CODING_AGENT=true")
 }
