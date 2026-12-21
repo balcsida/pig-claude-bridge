@@ -1,16 +1,16 @@
 # Compatibility
 
-What this port is pinned to, and every place where it differs from the TypeScript bridge (pi-claude-bridge at `6aa276a`) with the reason. Each item states the TypeScript behaviour, the port's behaviour and why. Evidence for the behaviours that hold is in [verification.md](verification.md); provenance of each file is in [../UPSTREAM.md](../UPSTREAM.md).
+What this port is pinned to, and every place where it differs from the TypeScript bridge (pi-claude-bridge, followed up to `f4358a3`) with the reason. Each item states the TypeScript behaviour, the port's behaviour and why. Evidence for the behaviours that hold is in [verification.md](verification.md); provenance of each file is in [../UPSTREAM.md](../UPSTREAM.md).
 
 ## Pins
 
 | what | pin |
 |---|---|
-| PiG | 0.7.0 (`pig 0.7.0+1.5.0`) |
-| PiG Go SDK | `github.com/MichaelKinsy/PiG/extensions/sdk` v0.7.0, Go 1.26 floor |
-| Claude Code | 2.1.310 minimum (the port warns when the binary is older); verified against 2.1.319 |
+| PiG | 0.9.5 (upstream pi 1.9.0) |
+| PiG Go SDK | `github.com/Pi-in-Go/PiG/extensions/sdk` v0.9.5, Go 1.26 floor |
+| Claude Code | 2.1.310 minimum (the port warns when the binary is older); 2.1.321 for the inline prompt resume; verified against 2.1.353 |
 | Agent SDK protocol | `@anthropic-ai/claude-agent-sdk` 0.3.310 (Claude Code 2.1.310); [reference](reference/agent-sdk-protocol-0.3.310.md). 0.3.308 to 0.3.310 changes nothing on the wire that the bridge uses; the one new control subtype, survey feedback, is never sent |
-| pi-claude-bridge | `acbe45b` (0.11.0), https://github.com/elidickinson/pi-claude-bridge; see "Caught up to 0.11.0" below for what is not ported |
+| pi-claude-bridge | `f4358a3` (0.13.3 plus the unreleased commits after it), https://github.com/elidickinson/pi-claude-bridge; see "Caught up to 0.11.0" and "Caught up to f4358a3" below for what is not ported |
 | cc-session-io | 0.4.1 (MIT), the subset the bridge imports (`addToolResultBlocks` as `AddToolResultBlocks`; the 0.4.1 timestamp stamping is approximated by the port's monotonic clock) |
 | Pi compatibility surface | pi 1.4.0 (the Pi that PiG 0.5.3 tracks) |
 | `@modelcontextprotocol/sdk` | 1.31.0 (the TypeScript declares `^1.29.0`), only as the reference for the JSON-RPC responses the in-process MCP server produces |
@@ -22,7 +22,7 @@ What this port is pinned to, and every place where it differs from the TypeScrip
 
 **D2. The `claude` binary comes from `PATH` with a version notice.** TypeScript: the Agent SDK launches its bundled binary unless `pathToClaudeCodeExecutable` is set. Port: `provider.pathToClaudeCodeExecutable`, else `claude` on `PATH`; a one-time notice appears when the binary is older than 2.1.310. Reason: downloading the SDK's bundled binary from npm's platform packages would add download and checksum code. A missing binary fails the call with a notice (the TypeScript fell back to the bundled binary).
 
-**D3. Handlers run concurrently.** TypeScript: a single event loop; shared state needed no locking. Port: PiG runs one goroutine per host request, so session map, per-session state, prompt captures, the latest rate-limit event and notices are guarded by mutexes, parked tool calls are channels, abort is context cancellation, and every handler recovers panics. The race detector runs on the whole suite.
+**D3. Handlers run concurrently.** TypeScript: a single event loop; shared state needed no locking. Port: PiG runs one goroutine per host request, so session map, per-session state, the latest rate-limit event and notices are guarded by mutexes, parked tool calls are channels, abort is context cancellation, and every handler recovers panics. The race detector runs on the whole suite.
 
 **D4. Subagent mark sponsorship is not ported.** TypeScript: `sponsorMarkRebuildForSession` lets a subagent hand a rebuild mark to the module instance that serves the session, because several module instances share one process. Port: PiG subagents are separate processes, so there is nothing to sponsor; the function has no counterpart. The matching test, `unit-session-cwd` "shares the store across module instances", has no Go counterpart either.
 
@@ -63,11 +63,10 @@ What this port is pinned to, and every place where it differs from the TypeScrip
 - The notice date comes from `time.Now()`; the config file is rewritten only to add the notice key, preserving key order.
 - A config file that fails to parse is skipped as in the TypeScript, but the failure (`claude-bridge: failed to parse <path>: <err>`) goes to the debug log, when `CLAUDE_BRIDGE_DEBUG` is set, instead of `console.error`: an extension must not write to stderr.
 
-### Prompt capture
+### System prompt
 
-- Custom prompt sections arriving in one system message are rendered in name order. PiG delivers decoded maps without key order; the TypeScript keeps insertion order. No test pins the two-section case.
+- Sections arriving in the transcript's system messages are rendered in PiG's builder order (preamble, tools, rules, docs, addendum, project context, skills, cwd), custom ones after them in name order. PiG delivers decoded maps without key order; the TypeScript takes pi-ai's replay order (`getSystemMessageText`).
 - `PlaceCarriedAttachments` returns `(attachments, skipped)`, as the TypeScript object does. The audit-record test appends uuid-less lines directly and the test helper uses a fixed `/work` project path.
-- Two Pi-builder-dependent prompt-capture tests became literal-string assertions (the TypeScript tests depended on Pi's prompt builder). `CollectPromptSkills` guards against inheritance cycles by visiting each capture once (`visited` set), listing ancestors first and each skill file once; at a cycle it stops silently where the TypeScript throws `Cyclic prompt inheritance` (projection still fails on one).
 
 ### Tool schemas and the MCP server
 
@@ -142,6 +141,19 @@ The port followed pi-claude-bridge from 6aa276a to acbe45b (0.10.0 and 0.11.0, 1
 Port-only, with no TypeScript counterpart: **`CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1`** in `CCChildEnv`. In Claude Code 2.1.319 feature-flag evaluation (`Ph()`) requires both no disable variable and telemetry on, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` counts as telemetry off, so the TypeScript already runs with flags off; the explicit variable also keeps the disk cache closed should `CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` be exported, and `TestDisableFeatureFlagsTurnsFlagEvaluationOff` pins the behaviour.
 
 Not ported: the AskClaude split (D8), `CLAUDE_BRIDGE_TRACE_DIR` and the `diag/` tooling (D9), the per-session scope of shutdown (D10), the removal of the `provider.plan` startup notice (the port detects the plan instead and never asked), and the `BRIDGE_VERSION`/SDK version log line at load. D1 to D7 above still hold.
+
+## Caught up to f4358a3
+
+The port followed pi-claude-bridge from acbe45b to f4358a3 (0.12.0 to 0.13.3 and the unreleased commits after it, 43 commits). Ported: the dropped-message warning (#246); the Extra Usage warning and error note (f14f2ed); tool calls Claude Code rejects (#218); the whole system prompt and `provider.systemPromptPreset`, with prompt capture and its hooks removed (#262); the inline prompt resume and what it needs (#274, #306, #305, #297); per-block uuids (#290) and sibling attachments (#327) in the cut; tool-call arguments while they stream (#294); rate-limit headers (#275) and warnings (#315); usage, user settings in safe mode and the early abort of one-off calls (5630578, #284); `CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off` (83991c3); `provider.disableAllHooks` (#317) and `provider.userSettings` (#252); the unreplayable tail turn (#248); Mythos listed last (#259).
+
+Where the port differs:
+
+- **The inline prompt resume follows the Claude Code version.** TypeScript: only its bundled binary gets the prompt written into the session file; a `pathToClaudeCodeExecutable` keeps the stdin path. Port: there is no bundled binary (D2), so a `claude` of 2.1.321 or newer, the version the TypeScript bundles and proved it on, gets the inline prompt and an older or unreadable version the stdin path. `TestAnInlinePromptAfterAToolResultResumesWithoutASyntheticReply` pins the behaviour on the installed binary.
+- **An invalid `provider.systemPromptPreset` does not stop the extension.** TypeScript: a startup error. Port: the value is reported in the debug log and counts as `"claude_code"`, as every other mistyped key is skipped.
+- **Tool-call arguments are re-parsed, not parsed incrementally.** TypeScript: pi-ai's `ToolCallArgumentsStream`. Port: `partialToolArgs` parses the argument text read so far, at every delta below 4 KB and once per KB after, with pi-ai's rules for incomplete text; malformed text keeps the last arguments shown. A finished call that never got Claude Code's completed block has no `argumentsError`.
+- **PiG's prompt, not pi's, was measured against Anthropic's third-party check.** `TestPigSystemPromptStaysOnThePlan` sends the default prompt of PiG 0.9.5 as the preset's append and alone; both stayed on the plan on 2026-12-21.
+
+Not ported: the pi-ai api registry entry for direct `complete()` calls (#268; PiG has no such registry), the parent UI kept across a headless subagent's start (#292; the port has no process-wide UI, each call notifies through its own host), the memoized bundled binary (#287; the port never ran the Agent SDK), the `CLAUDE_BRIDGE_TRACE_DIR` keys (D9) and the `diag/` probes.
 
 ## Pi-only tests that are not ported
 

@@ -158,14 +158,21 @@ func TestPromptAndWaitAborts(t *testing.T) {
 
 func TestPromptAndWaitSkipsSkillsWhenReadIsBlocked(t *testing.T) {
 	h := newProviderHarness(t, nil)
+	h.b.OnBeforeAgentStart(map[string]any{"skills": []any{map[string]any{"name": "browser", "description": "d", "filePath": "/skills/browser/SKILL.md"}}})
+	// Skills are offered only when Claude Code has a Read tool to open them with.
 	h.script(replies("ok"))
-	// No prompt capture exists, so resolving skills would fail; a mode without Read must not need one.
 	if _, err := h.b.PromptAndWait(context.Background(), h.host, AskRequest{Prompt: "q", DisallowedTools: []string{"Read"}}); err != nil {
 		t.Fatal(err)
 	}
+	if got := h.lastSpawn().opts.AppendSystemPrompt; got != "" {
+		t.Fatalf("skills offered without Read: %q", got)
+	}
 	h.script(replies("ok"))
-	if _, err := h.b.PromptAndWait(context.Background(), h.host, AskRequest{Prompt: "q", SystemPrompt: "unknown"}); err == nil {
-		t.Fatal("an unresolvable prompt did not fail a call that needs skills")
+	if _, err := h.b.PromptAndWait(context.Background(), h.host, AskRequest{Prompt: "q"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.lastSpawn().opts.AppendSystemPrompt; !strings.Contains(got, "<location>/skills/browser/SKILL.md</location>") {
+		t.Fatalf("the run's skills did not reach Claude Code: %q", got)
 	}
 }
 

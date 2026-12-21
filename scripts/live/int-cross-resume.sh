@@ -55,7 +55,7 @@ FIRST_SYNC=$(grep -o 'syncResult: path=[a-z-]*' "$DEBUG_LOG" | head -1 || true)
 echo "First sync: ${FIRST_SYNC:-none}"
 check "the first turn rebuilt a Claude Code session (syncResult: path=rebuild)" test "$FIRST_SYNC" = "syncResult: path=rebuild"
 
-SESSION_ID=$(grep -o 'query done, session=[0-9a-f]*' "$DEBUG_LOG" | tail -1 | cut -d= -f2 || true)
+SESSION_ID=$(grep -o 'syncResult: path=[a-z-]* sessionId=[0-9a-f-]*' "$DEBUG_LOG" | tail -1 | sed 's/.*sessionId=//' || true)
 SESSION_FILE=$(compgen -G "$CC_PROJECT_DIR/${SESSION_ID:-none}*.jsonl" | head -1 || true)
 echo "Claude Code session: ${SESSION_FILE:-not found}"
 check "the rebuilt Claude Code session file exists under the project hash" test -n "$SESSION_FILE"

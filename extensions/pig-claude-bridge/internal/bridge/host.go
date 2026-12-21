@@ -12,7 +12,6 @@ import (
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/config"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/models"
-	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/promptcapture"
 )
 
 // Host is what the bridge needs from PiG for one request. It is passed into every
@@ -24,7 +23,6 @@ type Host interface {
 	Cwd() string
 	AgentDir() string
 	ConfigDirName() string
-	SystemPrompt() (string, error)
 	// Mode is PiG's run mode: "tui", "rpc", "json" or "print".
 	Mode() string
 }
@@ -57,6 +55,12 @@ type Bridge struct {
 	syncLocks map[string]*sync.Mutex
 	// historyRewritten holds the pi session ids pi rewrote (compact, tree) since their last query.
 	historyRewritten map[string]struct{}
+	// rejectedToolCalls are the errors of queries that ended on a tool call Claude Code
+	// rejected while pi was running it, by pi session. That session's next provider
+	// call takes its entry.
+	rejectedToolCalls map[string]rejectedToolCall
+	// sentTurns are the user messages each pi session's last request ended with (noticeDroppedTurn).
+	sentTurns map[string]sentTurn
 	// webCalls are the web tool calls handed to pi and not handed back yet, by tool
 	// use id. webMu guards it and is taken last: after q.mu, never before it.
 	webMu    sync.Mutex
@@ -69,21 +73,26 @@ type Bridge struct {
 	pendingSummary string
 	// pendingNotices are the startup notices not yet shown.
 	pendingNotices []string
-	// lastPromptOptions are the pi prompt options stashed at before_agent_start for the
-	// later boundaries to reuse.
-	lastPromptOptions *promptOptions
+	// lastSkills are the skills pi loaded for the latest run (before_agent_start).
+	lastSkills []map[string]any
 	// executable is the resolved Claude Code binary; "" until the first query resolves it.
-	executable string
+	// inlineResume says its version resumes a prompt written into the session file.
+	executable   string
+	inlineResume bool
 	// resolveMu serialises resolveExecutable; it is never taken under mu.
 	resolveMu sync.Mutex
 
-	// captures is the prompt-capture registry, guarded by its own mutex.
-	captures    *promptcapture.Captures
 	longContext models.LongContextSettings
 	// fastMode adds fastMode to Claude Code's --settings; /claude-fast flips it mid-session.
 	fastMode atomic.Bool
 	// plan is provider.plan as configured or detected, "" when unknown; the footer shows it.
 	plan string
+	// rateLimitWarnings dedupes plan-usage warnings across queries and sessions, one
+	// entry per plan window (keyed by rateLimitType); warnedUnplannedOverage says a
+	// request was already reported as billed to Extra Usage with the plan limit not
+	// reached. Plan usage is per account. Both guarded by mu.
+	rateLimitWarnings      map[string]rateLimitWarning
+	warnedUnplannedOverage bool
 	// lastUsage is the usage windows the footer last showed, guarded by mu.
 	lastUsage string
 
@@ -102,17 +111,20 @@ func New(d Deps) *Bridge {
 		d.Now = time.Now
 	}
 	b := &Bridge{
-		deps:             d,
-		sessions:         map[string]*SessionState{},
-		loaded:           map[string]bool{},
-		known:            map[string]bool{},
-		writers:          map[string]<-chan struct{}{},
-		syncLocks:        map[string]*sync.Mutex{},
-		historyRewritten: map[string]struct{}{},
-		contexts:         map[*QueryContext]struct{}{},
-		webCalls:         map[string]*webCall{},
-		cwds:             map[string]string{},
-		longContext:      LongContextSettings(d.Config.Provider),
+		deps:              d,
+		sessions:          map[string]*SessionState{},
+		loaded:            map[string]bool{},
+		known:             map[string]bool{},
+		writers:           map[string]<-chan struct{}{},
+		syncLocks:         map[string]*sync.Mutex{},
+		historyRewritten:  map[string]struct{}{},
+		rateLimitWarnings: map[string]rateLimitWarning{},
+		sentTurns:         map[string]sentTurn{},
+		rejectedToolCalls: map[string]rejectedToolCall{},
+		contexts:          map[*QueryContext]struct{}{},
+		webCalls:          map[string]*webCall{},
+		cwds:              map[string]string{},
+		longContext:       LongContextSettings(d.Config.Provider),
 	}
 	if p := d.Config.Provider; p != nil && p.FastMode != nil {
 		b.fastMode.Store(*p.FastMode)
@@ -120,7 +132,6 @@ func New(d Deps) *Bridge {
 	if p := d.Config.Provider; p != nil && p.Plan != nil {
 		b.plan = *p.Plan
 	}
-	b.captures = promptcapture.NewCaptures(0, b.debugCaptureMiss)
 	b.queueStartupNotices()
 	for _, p := range d.Config.Problems {
 		b.debugf("%s", p)

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 func fp(f float64) *float64 { return &f }
@@ -23,6 +23,33 @@ func windows() map[string]*UsageWindow {
 }
 
 func TestRateLimitHeaders(t *testing.T) {
+	const prefix = "anthropic-ratelimit-unified-"
+	t.Run("reports the event's own window when there are no unifiedWindows (pi-claude-bridge #275)", func(t *testing.T) {
+		got := rateLimitHeaders(RateLimitInfo{Status: "allowed_warning", ResetsAt: fp(1789770600), RateLimitType: "five_hour", Utilization: fp(0.92)})
+		if got[prefix+"5h-utilization"] != "0.92" || got[prefix+"5h-reset"] != "1789770600" {
+			t.Fatalf("headers = %v", got)
+		}
+	})
+	t.Run("prefers unifiedWindows over the event's own window", func(t *testing.T) {
+		got := rateLimitHeaders(RateLimitInfo{Status: "allowed", ResetsAt: fp(1789000000), RateLimitType: "five_hour", Utilization: fp(0.9),
+			UnifiedWindows: map[string]*UsageWindow{"five_hour": {Utilization: fp(0.14), ResetsAt: fp(1789770600)}}})
+		if got[prefix+"5h-utilization"] != "0.14" || got[prefix+"5h-reset"] != "1789770600" {
+			t.Fatalf("headers = %v", got)
+		}
+	})
+	t.Run("reports an overage window, keeping the explicit overage reset", func(t *testing.T) {
+		got := rateLimitHeaders(RateLimitInfo{Status: "allowed_warning", ResetsAt: fp(1789000000), RateLimitType: "overage", Utilization: fp(0.8), OverageResetsAt: fp(1790812800)})
+		if got[prefix+"overage-utilization"] != "0.8" || got[prefix+"overage-reset"] != "1790812800" {
+			t.Fatalf("headers = %v", got)
+		}
+	})
+	t.Run("does not invent a window header for a claim the API has no window for", func(t *testing.T) {
+		for name := range rateLimitHeaders(RateLimitInfo{Status: "allowed_warning", RateLimitType: "seven_day_opus", Utilization: fp(0.5)}) {
+			if strings.HasSuffix(name, "-utilization") {
+				t.Fatalf("invented %s", name)
+			}
+		}
+	})
 	t.Run("names each unified window with Claude Code's header abbreviation", func(t *testing.T) {
 		got := rateLimitHeaders(RateLimitInfo{
 			Status: "allowed", ResetsAt: fp(1789770600), RateLimitType: "five_hour", UnifiedWindows: windows(),
@@ -222,26 +249,63 @@ func TestHandleRateLimitEvent(t *testing.T) {
 			t.Fatalf("notices = %q", h.notices)
 		}
 	})
-	t.Run("an allowed event re-arms the warning", func(t *testing.T) {
+	t.Run("dedupes each limit on its own, across queries, and warns again after its reset (pi-claude-bridge #315)", func(t *testing.T) {
 		b, _, _ := newTestBridge(t, false)
-		q, h := newQueryContext(), &recordingHost{}
-		b.handleRateLimitEvent(h, q, warn(0.8, 0.75))
-		b.handleRateLimitEvent(h, q, RateLimitInfo{Status: "allowed"})
-		if q.lastRateLimitWarnStep != nil || q.lastRateLimitWarnThreshold != nil {
-			t.Fatal("dedupe not re-armed")
+		h := &recordingHost{}
+		warning := func(kind string, u float64, resetsAt *float64) RateLimitInfo {
+			return RateLimitInfo{Status: "allowed_warning", RateLimitType: kind, Utilization: fp(u), ResetsAt: resetsAt, SurpassedThreshold: fp(0.75)}
 		}
-		b.handleRateLimitEvent(h, q, warn(0.8, 0.75))
-		if len(h.notices) != 2 {
+		weekly := 1791900000.0
+		fiveHour := warning("five_hour", 0.88, fp(1791580200))
+		for _, info := range []RateLimitInfo{fiveHour, warning("seven_day", 0.85, fp(weekly)), fiveHour} {
+			b.handleRateLimitEvent(h, newQueryContext(), info)
+		}
+		for _, info := range []RateLimitInfo{
+			fiveHour,
+			{Status: "allowed", RateLimitType: "five_hour"},
+			{Status: "rejected", RateLimitType: "seven_day_opus"},
+			fiveHour,
+			warning("seven_day", 0.86, nil),
+			warning("seven_day", 0.86, fp(weekly)),
+			warning("seven_day", 0.80, fp(weekly+7*86400)),
+		} {
+			b.handleRateLimitEvent(h, newQueryContext(), info)
+		}
+		want := []string{
+			"warning: Claude rate limit warning: 88% used (five_hour)",
+			"warning: Claude rate limit warning: 85% used (seven_day)",
+			"warning: Claude subscription rate limit reached (seven_day_opus) — resets at unknown",
+			"warning: Claude rate limit warning: 80% used (seven_day)",
+		}
+		if !reflect.DeepEqual(h.notices, want) {
 			t.Fatalf("notices = %q", h.notices)
 		}
 	})
-	t.Run("a rejection re-arms the warning", func(t *testing.T) {
+	t.Run("a request billed to Extra Usage with no plan limit reached warns once per process", func(t *testing.T) {
 		b, _, _ := newTestBridge(t, false)
+		h := &recordingHost{}
+		billed := RateLimitInfo{Status: "allowed", OverageInUse: true}
+		b.handleRateLimitEvent(h, newQueryContext(), RateLimitInfo{Status: "allowed"})
+		b.handleRateLimitEvent(h, newQueryContext(), billed)
+		b.handleRateLimitEvent(h, newQueryContext(), billed)
+		// A rejected plan window served from Extra Usage has its own notice.
+		b.handleRateLimitEvent(h, newQueryContext(), RateLimitInfo{Status: "rejected", OverageInUse: true, IsUsingOverage: true})
+		want := []string{
+			"warning: Claude Code request billed to Extra Usage: " + thirdPartySuspect + ", or this model needs usage credits on your plan",
+			"warning: Claude subscription rate limit reached (unknown) — requests are now billed to Extra Usage",
+		}
+		if !reflect.DeepEqual(h.notices, want) {
+			t.Fatalf("notices = %q", h.notices)
+		}
+	})
+	t.Run("Extra Usage the user chose for 1M is not reported", func(t *testing.T) {
+		b, _, _ := newTestBridge(t, false)
+		b.longContext.LongContextExtraUsage = true
 		q, h := newQueryContext(), &recordingHost{}
-		b.handleRateLimitEvent(h, q, warn(0.8, 0.75))
-		b.handleRateLimitEvent(h, q, RateLimitInfo{Status: "rejected"})
-		if q.lastRateLimitWarnStep != nil || q.lastRateLimitWarnThreshold != nil {
-			t.Fatal("dedupe not re-armed")
+		q.model = map[string]any{"id": "claude-sonnet-4-6"}
+		b.handleRateLimitEvent(h, q, RateLimitInfo{Status: "allowed", OverageInUse: true})
+		if len(h.notices) != 0 {
+			t.Fatalf("notices = %q", h.notices)
 		}
 	})
 	t.Run("the usage windows go to the footer status", func(t *testing.T) {

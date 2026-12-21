@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccsession"
@@ -84,6 +85,44 @@ func CompareHistory(priors []string, recorded Recording) Comparison {
 	return c
 }
 
+// visibleReply reports whether an assistant message's blocks hold visible text or a
+// tool call. Claude Code drops a reply with neither when it loads a transcript, so
+// the bridge never cuts or resumes at one (pi-claude-bridge #305). It takes pi's
+// blocks (toolCall) or Claude Code's (tool_use).
+func visibleReply(content any) bool {
+	for _, raw := range list(content) {
+		switch block := obj(raw); block["type"] {
+		case "text":
+			if strings.TrimSpace(str(block["text"])) != "" {
+				return true
+			}
+		case "toolCall", "tool_use":
+			return true
+		}
+	}
+	return false
+}
+
+// visibleBlocks is visibleReply for the blocks written to a Claude Code session.
+func visibleBlocks(blocks []ccsession.Block) bool {
+	for _, b := range blocks {
+		switch block := b.(type) {
+		case ccsession.TextBlock:
+			if strings.TrimSpace(block.Text) != "" {
+				return true
+			}
+		case ccsession.ToolUseBlock:
+			return true
+		}
+	}
+	return false
+}
+
+// hiddenReply reports whether a pi message is an assistant reply Claude Code drops on load.
+func hiddenReply(message map[string]any) bool {
+	return message["role"] == "assistant" && !visibleReply(message["content"])
+}
+
 func updatePendingTools(pending map[string]struct{}, message map[string]any) {
 	switch message["role"] {
 	case "assistant":
@@ -115,15 +154,16 @@ func ImportHistory(session *ccsession.Session, messages []map[string]any, custom
 	repaired, origin := ccsession.RepairWithOrigin(anthropic)
 	placed, _ := convert.PlaceCarriedAttachments(carried, repaired)
 	type write struct {
-		uuid    string
-		sources []int
-		pending int
+		uuid      string
+		sources   []int
+		pending   int
+		invisible bool // an assistant record Claude Code drops on load
 	}
 	var writes []write
 	direct := map[int]bool{}
 	pending := map[string]struct{}{}
 	var previousSources []int
-	emit := func(sources []int) { writes = append(writes, write{session.LastUUID(), sources, len(pending)}) }
+	emit := func(sources []int) { writes = append(writes, write{session.LastUUID(), sources, len(pending), false}) }
 	for i, message := range repaired {
 		var sources []int
 		if origin[i] < 0 {
@@ -163,6 +203,7 @@ func ImportHistory(session *ccsession.Session, messages []map[string]any, custom
 				return Recording{}, err
 			}
 			emit(sources)
+			writes[len(writes)-1].invisible = !visibleBlocks(blocks)
 		} else if text, ok := message.Content.(string); ok {
 			if err := session.AddUserMessage(text); err != nil {
 				return Recording{}, err
@@ -224,7 +265,7 @@ func ImportHistory(session *ccsession.Session, messages []map[string]any, custom
 		cuttable := false
 		if real {
 			uuid = writes[boundary].uuid
-			cuttable = len(piPending) == 0 && writes[boundary].pending == 0
+			cuttable = !writes[boundary].invisible && len(piPending) == 0 && writes[boundary].pending == 0
 			for _, w := range writes[:boundary+1] {
 				for _, index := range w.sources {
 					if index > i {
@@ -566,12 +607,12 @@ func (l *LiveRecording) acknowledgeLocked(uuid string) bool {
 // Assistant takes the next slot for an emitted assistant step; uuid may be ""
 // until CompleteAssistant names it. resetTools false keeps the outstanding tool
 // calls (an assistant with no content).
-func (l *LiveRecording) Assistant(digest string, toolCalls []string, uuid string, resetTools bool) int {
+func (l *LiveRecording) Assistant(digest string, toolCalls []string, uuid string, resetTools, nonCuttable bool) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	index := l.nextIndex
 	l.nextIndex++
-	l.slots[index] = &liveSlot{digest: digest, uuid: uuid, toolCalls: append([]string{}, toolCalls...), assistant: true, resetTools: resetTools}
+	l.slots[index] = &liveSlot{digest: digest, uuid: uuid, toolCalls: append([]string{}, toolCalls...), assistant: true, resetTools: resetTools, nonCuttable: nonCuttable}
 	l.flush()
 	return index
 }

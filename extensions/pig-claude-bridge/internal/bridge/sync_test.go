@@ -202,7 +202,7 @@ func TestParkedQueriesAndHistoryChanges(t *testing.T) {
 		waitParked(t, h.liveFor("pi-diverge"), 1)
 
 		// An extension edited the prompt while the tool ran; the result arrives over the new history.
-		h.script(answersPrompt("cc", "continued"))
+		h.script(answers("cc", "continued"))
 		edited := msgs(userMsg("read a (edited)"), parkedReply, toolResultMsg("toolu_2"))
 		continued := finalOf(t, h.call(context.Background(), "pi-diverge", edited, readTool))
 		if replyText(continued) != "continued" || len(h.spawns()) != 2 {
@@ -211,7 +211,7 @@ func TestParkedQueriesAndHistoryChanges(t *testing.T) {
 		if got := receive(t, reply, "the parked handler"); !strings.Contains(got.Text, "discarded") {
 			t.Fatalf("parked handler = %+v", got)
 		}
-		if got := firstPrompt(t, h.lastSpawn()); !strings.Contains(got, "context was compacted") {
+		if got := h.inlinePrompt(h.lastSpawn()); !strings.Contains(got, "context was compacted") {
 			t.Fatalf("prompt = %q", got)
 		}
 		data, err := os.ReadFile(h.sessionFile(h.lastSpawn().opts.Resume, h.lastSpawn().opts.Cwd))

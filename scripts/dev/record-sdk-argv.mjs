@@ -43,7 +43,8 @@ try {
 		["provider", provider()],
 		["provider-debug", { ...provider(), debug: true, debugFile: join(tmp, "cli-debug.log") }],
 		["isolated-summary", {
-			cwd, env, settings: { autoMemoryEnabled: false }, tools: [], strictMcpConfig: true, settingSources: [],
+			cwd, env, settings: { outputStyle: "default" }, extraArgs: { "safe-mode": null, "disable-slash-commands": null },
+			tools: [], strictMcpConfig: true, settingSources: ["user"],
 			skills: [], persistSession: false, systemPrompt: "SYSTEM", model: "claude-opus-5-5", maxTurns: 1, effort: "high",
 			resume: "11111111-1111-1111-1111-111111111111",
 		}],

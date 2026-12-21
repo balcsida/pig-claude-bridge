@@ -13,7 +13,6 @@ import (
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/config"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/convert"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/models"
-	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/promptcapture"
 )
 
 // AskRequest is one AskClaude call (index.ts promptAndWait's arguments).
@@ -21,8 +20,6 @@ type AskRequest struct {
 	Prompt string
 	// DisallowedTools are the Claude Code tools the mode blocks.
 	DisallowedTools []string
-	// SystemPrompt is the calling pi session's prompt, used to resolve the skills block.
-	SystemPrompt string
 	// AppendSkills false leaves the skills block out; nil and true include it.
 	AppendSkills *bool
 	// Model is a shortcut or id; "" means opus. Thinking is a pi level; "" and "off" send no effort.
@@ -81,17 +78,13 @@ func (b *Bridge) PromptAndWait(ctx context.Context, host Host, r AskRequest) (te
 		}
 	}
 
-	// Resolved only when the answer would be used: a miss must not fail a call that has
-	// skills switched off or no reader to open a skill file with.
+	// Skills are offered only when Claude Code has a Read tool to open them with.
 	skillsBlock := ""
 	if (r.AppendSkills == nil || *r.AppendSkills) && !slices.Contains(r.DisallowedTools, "Read") {
-		capture, err := b.captures.ResolveOrDerive(r.SystemPrompt)
-		if err != nil {
-			return "", err
-		}
-		if capture != nil {
-			skillsBlock, _ = convert.RenderSkillsBlock(promptcapture.CollectPromptSkills(capture), "native")
-		}
+		b.mu.Lock()
+		skills := b.lastSkills
+		b.mu.Unlock()
+		skillsBlock = convert.RenderSkillsBlock(skills)
 	}
 
 	effort := ""

@@ -229,3 +229,54 @@ func TestWebToolNamesAreOnlyTheWebToolsAndOnlyWhenAsked(t *testing.T) {
 		t.Fatalf("a mistyped webTools turned tools on: %v", got)
 	}
 }
+
+func TestSystemPromptPreset(t *testing.T) {
+	for _, c := range []struct {
+		provider string
+		on       bool
+		problem  bool
+	}{
+		{`{}`, true, false},
+		{`{"systemPromptPreset":"claude_code"}`, true, false},
+		{`{"systemPromptPreset":false}`, false, false},
+		{`{"systemPromptPreset":null}`, false, false},
+		// The TypeScript refuses to start on these; the port reports them and keeps the default.
+		{`{"systemPromptPreset":true}`, true, true},
+		{`{"systemPromptPreset":"other"}`, true, true},
+	} {
+		dir := t.TempDir()
+		write(t, GlobalConfigPath(dir), `{"provider":`+c.provider+`}`)
+		cfg := Load(dir)
+		if got := cfg.Provider.PresetOn(); got != c.on {
+			t.Errorf("%s: PresetOn = %t, want %t", c.provider, got, c.on)
+		}
+		if got := len(cfg.Problems) == 1 && strings.Contains(cfg.Problems[0], "systemPromptPreset must be"); got != c.problem {
+			t.Errorf("%s: problems = %q", c.provider, cfg.Problems)
+		}
+	}
+	if !(*ProviderConfig)(nil).PresetOn() {
+		t.Error("no provider config must mean the preset is on")
+	}
+}
+
+func TestHooksAndUserSettingsSwitches(t *testing.T) {
+	if got := ClaudeCodeSettings(&ProviderConfig{DisableAllHooks: ptr(true)}); !reflect.DeepEqual(got, map[string]any{"autoMemoryEnabled": false, "disableAllHooks": true}) {
+		t.Errorf("settings = %v", got)
+	}
+	if _, set := ClaudeCodeSettings(&ProviderConfig{DisableAllHooks: ptr(false)})["disableAllHooks"]; set {
+		t.Error("disableAllHooks false must not reach Claude Code's settings")
+	}
+	for _, c := range []struct {
+		p    *ProviderConfig
+		want []string
+	}{{nil, []string{"user"}}, {&ProviderConfig{}, []string{"user"}}, {&ProviderConfig{UserSettings: ptr(true)}, []string{"user"}}, {&ProviderConfig{UserSettings: ptr(false)}, []string{}}} {
+		if got := c.p.SettingSources(); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("SettingSources(%+v) = %v, want %v", c.p, got, c.want)
+		}
+	}
+	dir := t.TempDir()
+	write(t, GlobalConfigPath(dir), `{"provider":{"disableAllHooks":true,"userSettings":false}}`)
+	if p := Load(dir).Provider; p.DisableAllHooks == nil || !*p.DisableAllHooks || len(p.SettingSources()) != 0 {
+		t.Errorf("loaded = %+v", p)
+	}
+}

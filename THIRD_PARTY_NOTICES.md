@@ -67,7 +67,7 @@ SOFTWARE.
 
 ## PiG SDK
 
-- Source: https://github.com/MichaelKinsy/PiG, `extensions/sdk` v0.5.3, which this extension imports as a Go module
+- Source: https://github.com/Pi-in-Go/PiG (formerly github.com/MichaelKinsy/PiG), `extensions/sdk` v0.9.5, which this extension imports as a Go module
 - License: MIT, Michael Kinsy
 
 ```text

@@ -1300,6 +1300,12 @@ func TestGetUsageAnswersWithKeyedWindows(t *testing.T) {
 	if err := json.Unmarshal(raw, &reply); err != nil {
 		t.Fatalf("get_usage reply: %v", err)
 	}
+	if v, present := reply["rate_limits"]; present && v == nil {
+		// Seen on 2.1.353 (2026-12-21): for some minutes every reply was rate_limits:null with
+		// rate_limits_available:true, answered in 0.1 s, then the keyed windows came back. The footer
+		// falls back to the event's windows then (TestPlanUsageStatus).
+		t.Skipf("get_usage has no windows right now: %s", raw)
+	}
 	limits, ok := at(reply, "rate_limits").(map[string]any)
 	if !ok {
 		t.Fatalf("get_usage reply has no rate_limits: %s", raw)
@@ -1520,5 +1526,280 @@ func TestAuthStatusJSONNamesTheSubscriptionType(t *testing.T) {
 	}
 	if !slicesContain([]any{"pro", "max", "team", "enterprise", "ultra"}, sub) {
 		t.Errorf("subscriptionType %q is not a known plan", sub)
+	}
+}
+
+// The provider sends PiG's whole system prompt, as the claude_code preset's append or, with
+// provider.systemPromptPreset off, as the system prompt itself (pi-claude-bridge #262). Anthropic reads
+// some system prompts as a third-party app's and bills them to Extra Usage with plan limits left, or
+// refuses them with "out of extra usage" when there is none (pi 1.4.0's prompt was one). The fixture is
+// the default prompt PiG 0.9.5 renders (no context files or skills), paths normalised; refresh it when PiG rewords its prompt.
+func TestPigSystemPromptStaysOnThePlan(t *testing.T) {
+	prompt, err := os.ReadFile("testdata/pig-0.9.5-default-prompt.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	arms := []struct {
+		name string
+		with func(*Options)
+	}{
+		{"control", func(*Options) {}},
+		{"append", func(o *Options) { o.AppendSystemPrompt = string(prompt) }},
+		{"plain", func(o *Options) { o.SystemPrompt, o.SystemPromptSet = string(prompt), true }},
+	}
+	for _, arm := range arms {
+		t.Run(arm.name, func(t *testing.T) {
+			o := providerOptions(t)
+			o.MaxTurns = 1
+			arm.with(&o)
+			got := run(t, startLive(t, o, nil), "Reply with just: OK")
+			var limits []any
+			for _, f := range got.frames {
+				if f["type"] == "rate_limit_event" {
+					limits = append(limits, f["rate_limit_info"])
+					if at(f, "rate_limit_info", "overageInUse") == true {
+						t.Errorf("the request was billed to Extra Usage: %v", f["rate_limit_info"])
+					}
+				}
+			}
+			t.Logf("rate limit events: %v", limits)
+			if got.result == nil || got.result["subtype"] != "success" || got.result["is_error"] == true {
+				t.Fatalf("result = %v", got.result)
+			}
+		})
+	}
+}
+
+// A resumed session that ends at a tool result (after a mid-turn compaction or a restart) gets a
+// synthetic "No response requested." assistant reply ahead of a prompt sent on stdin. With the prompt
+// written into the session file and ResumeInterruptedTurn set, Claude Code answers it as it is, images
+// included, and still has the SDK MCP tools and the appended system prompt (pi-claude-bridge #274, #306).
+func TestAnInlinePromptAfterAToolResultResumesWithoutASyntheticReply(t *testing.T) {
+	const filler = "No response requested."
+	const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	const marker = "SYSTEM-MARKER-306"
+	prompt := []any{
+		map[string]any{"type": "text", "text": "INLINE-PROMPT-274"},
+		map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": tinyPNG}},
+	}
+	cwd := scratchDir(t)
+	turn := func(inline bool) (request map[string]any, disk string, replayed bool) {
+		api := newStubAPI(t)
+		s, err := ccsession.Create(ccsession.Options{ProjectPath: cwd, Model: liveModel})
+		if err != nil {
+			t.Fatal(err)
+		}
+		steps := []error{
+			s.AddUserMessage("Read marker."),
+			s.AddAssistantMessage([]ccsession.Block{ccsession.ToolUseBlock{Type: "tool_use", ID: "toolu_274", Name: "mcp__custom-tools__probe", Input: json.RawMessage(`{}`)}}, ""),
+			s.AddToolResultBlocks([]ccsession.Block{ccsession.ToolResultBlock{Type: "tool_result", ToolUseID: "toolu_274", Content: "MARKER_OK"}}),
+		}
+		if inline {
+			steps = append(steps, s.AddUserMessage(prompt))
+		}
+		for _, err := range append(steps, s.Save()) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		inlineUUID := s.LastUUID()
+		o := providerOptionsIn(t, cwd)
+		o.Resume, o.MaxTurns, o.ResumeInterruptedTurn = s.ID(), 1, inline
+		o.AppendSystemPrompt = marker
+		o.Env = []string{"ANTHROPIC_BASE_URL=" + api.URL}
+		o.ExtraArgs = []ExtraArg{{Key: "replay-user-messages"}}
+		p := startLive(t, o, &bareServer{tools: []mcpTool{noArgTool("probe")}})
+		if !inline {
+			if err := p.WriteUser(UserMessage{Content: prompt}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		obs := collect(t, p, nil)
+		_ = p.EndInput()
+		_, _ = boundedWait(p)
+		for _, f := range obs.frames {
+			replayed = replayed || (f["type"] == "user" && f["isReplay"] == true && f["uuid"] == inlineUUID)
+		}
+		// Ours are the requests carrying the session, whatever side requests Claude Code makes.
+		var requests []map[string]any
+		api.mu.Lock()
+		for _, r := range api.requests {
+			if count(r["messages"], "MARKER_OK") > 0 {
+				requests = append(requests, r)
+			}
+		}
+		api.mu.Unlock()
+		if len(requests) != 1 {
+			t.Fatalf("inline=%t: %d requests, want 1; result = %v", inline, len(requests), obs.result)
+		}
+		data, err := os.ReadFile(s.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return requests[0], string(data), replayed
+	}
+	has := func(v any, sub string) bool { return count(v, sub) > 0 }
+	hasProbe := func(body map[string]any) bool { return has(body["tools"], `"mcp__custom-tools__probe"`) }
+
+	control, _, _ := turn(false)
+	if !has(control["messages"], filler) {
+		t.Error("a prompt on stdin after a tool result no longer gets the filler; the inline resume may be unnecessary")
+	}
+	body, disk, replayed := turn(true)
+	if has(body["messages"], filler) || strings.Contains(disk, filler) {
+		t.Error("Claude Code inserted a synthetic reply ahead of the inline prompt")
+	}
+	for _, want := range []string{"MARKER_OK", "INLINE-PROMPT-274", tinyPNG} {
+		if !has(body["messages"], want) {
+			t.Errorf("the request lacks %s", want)
+		}
+	}
+	if n := strings.Count(disk, "INLINE-PROMPT-274"); n != 1 {
+		t.Errorf("the inline prompt is on disk %d times, want 1", n)
+	}
+	if !replayed {
+		t.Error("Claude Code did not replay the inline prompt's uuid")
+	}
+	if !hasProbe(body) {
+		t.Error("the inline resume ran without the SDK MCP tools")
+	}
+	if !has(body["system"], marker) {
+		t.Error("the inline resume ran without the appended system prompt")
+	}
+}
+
+// CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off keeps Claude Code's "<total_tokens>" budget line and its
+// countdowns out of the request. The control arm runs the same child without the variable, which
+// BuildEnv does not allow, so both arms spawn it by hand.
+func TestTotalTokensReminderOffDropsTheTokenCountdown(t *testing.T) {
+	request := func(off bool) map[string]any {
+		api := newStubAPI(t)
+		o := providerOptions(t)
+		o.MaxTurns, o.NoSessionPersistence = 1, true
+		o.Env = []string{"ANTHROPIC_BASE_URL=" + api.URL}
+		ctx, cancel := context.WithTimeout(context.Background(), liveTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, o.Executable, BuildArgs(o)...)
+		cmd.Dir = o.Cwd
+		for _, kv := range BuildEnv(os.Environ(), o) {
+			if off || !strings.HasPrefix(kv, "CLAUDE_CODE_TOTAL_TOKENS_REMINDER=") {
+				cmd.Env = append(cmd.Env, kv)
+			}
+		}
+		stdin, _ := cmd.StdinPipe()
+		stdout, _ := cmd.StdoutPipe()
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+		user, _ := marshalFrame(UserMessage{Content: "Say OK."})
+		fmt.Fprintf(stdin, "%s\n%s\n", BuildInitialize(o, "init1"), user)
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(nil, 16<<20)
+		for sc.Scan() {
+			var f map[string]any
+			if json.Unmarshal(sc.Bytes(), &f) == nil && isResult(f) {
+				if req := api.last(); req != nil {
+					return req
+				}
+				break
+			}
+		}
+		t.Fatalf("off=%t: no request reached the API", off)
+		return nil
+	}
+	if count(request(false), "total_tokens") == 0 {
+		t.Skipf("Claude Code adds no <total_tokens> budget for %s here; the variable may be unnecessary", liveModel)
+	}
+	if n := count(request(true), "total_tokens"); n != 0 {
+		t.Errorf("CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off left %d total_tokens mentions in the request", n)
+	}
+}
+
+// The isolated one-off calls (compaction, branch summaries) load the user's settings for what
+// authenticates and routes a request, env and apiKeyHelper, but none of the user's customizations:
+// --safe-mode drops CLAUDE.md, hooks and custom output styles and keeps settings.json's env
+// (pi-claude-bridge #284). The stub's address reaches Claude Code only through that env.
+func TestSafeModeKeepsSettingsEnvAndDropsCustomizations(t *testing.T) {
+	api := newStubAPI(t)
+	configDir := t.TempDir()
+	marker := "probe-memory-" + newUUID(t)
+	hookRan := filepath.Join(configDir, "hook-ran")
+	settings := mustJSON(map[string]any{
+		"env": map[string]any{"ANTHROPIC_BASE_URL": api.URL, "ANTHROPIC_API_KEY": "stub"},
+		"hooks": map[string]any{"UserPromptSubmit": []any{map[string]any{"hooks": []any{
+			map[string]any{"type": "command", "command": "touch " + hookRan}}}}},
+	})
+	for name, body := range map[string][]byte{"settings.json": settings, "CLAUDE.md": []byte(marker + "\n")} {
+		if err := os.WriteFile(filepath.Join(configDir, name), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, safe := range []bool{false, true} {
+		_ = os.Remove(hookRan)
+		api.mu.Lock()
+		before := len(api.requests)
+		api.mu.Unlock()
+		o := providerOptions(t)
+		o.MaxTurns, o.NoSessionPersistence = 1, true
+		o.SettingSourcesSet, o.SettingSources = true, []string{"user"}
+		o.Env = []string{"CLAUDE_CONFIG_DIR=" + configDir, "ANTHROPIC_BASE_URL=", "ANTHROPIC_API_KEY="}
+		if safe {
+			o.ExtraArgs = []ExtraArg{{Key: "safe-mode"}, {Key: "disable-slash-commands"}}
+		}
+		obs := run(t, startLive(t, o, nil), "Reply OK.")
+		if obs.result == nil || obs.result["subtype"] != "success" {
+			t.Fatalf("safe=%v: result = %v", safe, obs.result)
+		}
+		api.mu.Lock()
+		reached := len(api.requests) > before
+		api.mu.Unlock()
+		if !reached {
+			t.Fatalf("safe=%v: the request did not reach the address in settings.json's env", safe)
+		}
+		_, err := os.Stat(hookRan)
+		hooked, remembered := err == nil, strings.Contains(string(mustJSON(api.last())), marker)
+		if !safe && !(hooked && remembered) {
+			t.Fatalf("control: hook ran = %t, CLAUDE.md loaded = %t; this test's control is obsolete", hooked, remembered)
+		}
+		if safe && (hooked || remembered) {
+			t.Errorf("--safe-mode: hook ran = %t, CLAUDE.md loaded = %t", hooked, remembered)
+		}
+	}
+}
+
+// provider.disableAllHooks is disableAllHooks:true in --settings, and provider.userSettings false is
+// an empty --setting-sources: either keeps the hooks of ~/.claude/settings.json out of a bridge turn
+// (pi-claude-bridge #317, #252).
+func TestUserHooksStayOutWithDisableAllHooksOrNoUserSettings(t *testing.T) {
+	api := newStubAPI(t)
+	configDir := t.TempDir()
+	hookRan := filepath.Join(configDir, "hook-ran")
+	settings := mustJSON(map[string]any{"hooks": map[string]any{"UserPromptSubmit": []any{map[string]any{"hooks": []any{
+		map[string]any{"type": "command", "command": "touch " + hookRan}}}}}})
+	if err := os.WriteFile(filepath.Join(configDir, "settings.json"), settings, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ran := func(with func(*Options)) bool {
+		_ = os.Remove(hookRan)
+		o := providerOptions(t)
+		o.MaxTurns, o.NoSessionPersistence = 1, true
+		o.SettingSourcesSet, o.SettingSources = true, []string{"user"}
+		o.Env = []string{"ANTHROPIC_BASE_URL=" + api.URL, "ANTHROPIC_API_KEY=stub", "CLAUDE_CONFIG_DIR=" + configDir}
+		with(&o)
+		if obs := run(t, startLive(t, o, nil), "Reply OK."); obs.result == nil || obs.result["subtype"] != "success" {
+			t.Fatalf("result = %v", obs.result)
+		}
+		_, err := os.Stat(hookRan)
+		return err == nil
+	}
+	if !ran(func(*Options) {}) {
+		t.Fatal("Claude Code did not run the user-level hook; this test's control is obsolete")
+	}
+	if ran(func(o *Options) { o.Settings = map[string]any{"disableAllHooks": true} }) {
+		t.Error("the user's hook ran despite disableAllHooks:true")
+	}
+	if ran(func(o *Options) { o.SettingSources = []string{} }) {
+		t.Error("the user's hook ran with no setting sources")
 	}
 }

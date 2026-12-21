@@ -11,12 +11,16 @@
 **It writes:**
 
 - Claude Code session files under `~/.claude/projects/<project hash>/` (or `$CLAUDE_CONFIG_DIR/projects/...`): a mirror of PiG's conversation, so Claude Code can resume it. They contain your prompts, tool calls and tool results in clear text, like any Claude Code session.
-- With `CLAUDE_BRIDGE_DEBUG=1` only: the bridge debug log `claude-bridge.log` and the per-query `cc-cli-logs/` in PiG's agent directory (or beside `CLAUDE_BRIDGE_DEBUG_PATH`). They can contain prompt text, tool results and, when the bridge rejects a prompt, the full system prompt. Do not attach them to a public issue without reading them first.
-- Always, debug or not: `claude-bridge-diag.log` in the agent directory, one JSON line per "should never happen" path (a system prompt the bridge cannot account for, an empty prompt). Entries hold counts, message roles and error texts; a prompt-capture error quotes the part of the system prompt where it diverged.
+- With `CLAUDE_BRIDGE_DEBUG=1` only: the bridge debug log `claude-bridge.log` and the per-query `cc-cli-logs/` in PiG's agent directory (or beside `CLAUDE_BRIDGE_DEBUG_PATH`). They can contain prompt text and tool results. Do not attach them to a public issue without reading them first.
+- Always, debug or not: `claude-bridge-diag.log` in the agent directory, one JSON line per "should never happen" path (an empty prompt, a rejected session pointer, a session file that fails verification). Entries hold counts, message roles, paths and error texts.
 - With `CLAUDE_BRIDGE_RECORD_STREAM=<path>` only: every frame Claude Code sends, appended to that path, which can be anywhere. The frames carry the whole conversation as Claude Code sees it: prompts, replies, thinking, tool calls and tool results.
 - `claude-bridge.json` in the agent directory: only the notice flags `startupNoticeShown` and `askClaudeDeprecationShown`, every other key preserved. An unparseable file is left untouched.
 
 **It reads:** `claude-bridge.json` in the agent directory and the project config directory, the session files it wrote (to verify them and to carry file attachments across a rebuild), and the output of `claude --version`.
+
+**It lets Claude Code load your `~/.claude/settings.json`.** Its hooks and plugins run inside bridge turns, with the conversation's transcript in reach as in any Claude Code session, and its `env` and `apiKeyHelper` apply. `provider.disableAllHooks` turns the hooks off and `provider.userSettings: false` skips the file. One-off calls (compaction, branch summaries) run in Claude Code's safe mode, which keeps `env` and `apiKeyHelper` and drops the rest. A project's `.claude/settings.json` and `settings.local.json` are never loaded.
+
+**It forwards PiG's system prompt whole** to Claude Code, and so to Anthropic: context files, skills and whatever an extension added to the prompt included.
 
 **It never handles API keys.** Authentication is Claude Code's own login. Note that an exported `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is inherited by the Claude Code child and redirects it; see the README.
 

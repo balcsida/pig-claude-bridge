@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/ccproto"
 	"github.com/balcsida/pig-claude-bridge/extensions/pig-claude-bridge/internal/convert"
@@ -67,6 +67,7 @@ func newConsumeHarness(t *testing.T, tools ...string) *consumeHarness {
 		for _, done := range h.started { // the log directory is removed after this
 			<-done
 		}
+		b.queries.Wait() // a rate_limit_event's get_usage goroutine logs too
 	})
 	if len(tools) > 0 {
 		var defs []map[string]any
@@ -1078,6 +1079,14 @@ func TestARateLimitedFailure(t *testing.T) {
 			t.Fatalf("message = %v", got)
 		}
 	})
+
+	t.Run("out of Extra Usage with no plan window rejected points at the system prompt", func(t *testing.T) {
+		h := newConsumeHarness(t)
+		h.consumeFrames(limitResult)
+		if got := str(h.q.turnOutput["errorMessage"]); got != limitResult["result"].(string)+" ("+thirdPartySuspect+")" {
+			t.Fatalf("message = %q", got)
+		}
+	})
 }
 
 func syntheticReport() map[string]any {
@@ -1454,7 +1463,11 @@ func TestResolveMcpTools(t *testing.T) {
 		t.Fatalf("tools = %v", tools)
 	}
 	wantSDK := map[string]string{"Read": "mcp__custom-tools__Read", "read": "mcp__custom-tools__Read"}
-	wantPi := map[string]string{"mcp__custom-tools__Read": "Read", "mcp__custom-tools__read": "Read"}
+	// Exact names only: a served name in the wrong case is not served (pi-claude-bridge #218).
+	wantPi := map[string]string{"mcp__custom-tools__Read": "Read"}
+	if _, ok := piToolNameFor("mcp__custom-tools__read", toPi); ok {
+		t.Fatal("a wrong-case name was mapped to a pi tool")
+	}
 	if !reflect.DeepEqual(toSDK, wantSDK) || !reflect.DeepEqual(toPi, wantPi) {
 		t.Fatalf("maps = %v / %v", toSDK, toPi)
 	}

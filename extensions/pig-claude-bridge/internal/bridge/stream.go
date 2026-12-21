@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 // Every function here that takes a *QueryContext locks q.mu itself, once, and
@@ -306,9 +306,18 @@ func (b *Bridge) processStreamEvent(q *QueryContext, frame map[string]any) {
 			block["thinking"] = str(block["thinking"]) + str(delta["thinking"])
 			q.emitLocked("thinking_delta", index, map[string]any{"delta": str(delta["thinking"])})
 		case dt == "input_json_delta" && block["type"] == "toolCall":
-			block["partialJson"] = str(block["partialJson"]) + str(delta["partial_json"])
-			if args := parsePartialJSON(str(block["partialJson"])); args != nil {
-				block["arguments"] = args
+			before := str(block["partialJson"])
+			text := before + str(delta["partial_json"])
+			block["partialJson"] = text
+			// The arguments read so far, so pi's tool renderers show paths, commands and
+			// previews while the call streams (pi-claude-bridge #294).
+			// shortcut: re-parses the whole text, every delta below 4KB and once per KB after,
+			// so the work is quadratic in the argument size (about 0.3 s of CPU at 500KB);
+			// replace with an incremental parser if tool arguments grow past that.
+			if len(text) < 4096 || len(text)/1024 != len(before)/1024 {
+				if args := partialToolArgs(text); args != nil {
+					block["arguments"] = args
+				}
 			}
 			q.emitLocked("toolcall_delta", index, map[string]any{"delta": str(delta["partial_json"])})
 		case dt == "signature_delta" && block["type"] == "thinking":

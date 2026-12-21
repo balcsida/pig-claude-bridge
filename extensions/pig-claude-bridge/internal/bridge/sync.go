@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,8 +21,12 @@ type SyncResult struct {
 	TargetSessionID string
 	Created         bool
 	// ForkAt is the uuid to fork SessionID at into TargetSessionID; "" otherwise.
-	ForkAt   string
-	Recorded Recording
+	ForkAt string
+	// InlinePromptUUID is the uuid of the turn's prompt when the sync wrote it into the
+	// session file for Claude Code to resume, because the priors ended at a user or
+	// tool-result record; "" when the prompt goes to stdin.
+	InlinePromptUUID string
+	Recorded         Recording
 	// State is the identity token of the mirror this sync read, retained until
 	// progress or completion commits this query; nil when the session had none.
 	State *SessionState
@@ -51,10 +56,10 @@ func rawRecords(records []ccsession.Record) []ccsession.RawRecord {
 // syncSharedSession compares pi's values with the session's recording, then keeps
 // Claude Code's own records up to the last valid cut: reuse when equal, fork when
 // the cut is the whole prior history, a prefix write when it is shorter, a full
-// import otherwise. promptDigest is the provider's system prompt append; a change
+// import otherwise. promptDigest covers the system prompt and the preset switch; a change
 // takes a full import, the only path on which CC records a new one. host may be
 // nil, in which case verification warnings only reach the logs.
-func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map[string]any, custom map[string]string, cwd, modelID, promptDigest string) (SyncResult, error) {
+func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map[string]any, custom map[string]string, cwd, modelID, promptDigest string, inlinePrompt any) (SyncResult, error) {
 	all := make([]any, len(messages))
 	for i, m := range messages {
 		all[i] = m
@@ -72,6 +77,10 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 	compared := Comparison{}
 	if state != nil {
 		compared = CompareHistory(priorDigests, state.Recording)
+		// A saved recording can mark a thinking-only reply cuttable even though CC drops it on load.
+		for compared.CutCount > 0 && (!state.Cuttable[compared.CutCount-1] || hiddenReply(priors[compared.CutCount-1])) {
+			compared.CutCount--
+		}
 	}
 	missingFile := false
 	if state != nil {
@@ -91,7 +100,28 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 	cwdChanged := state != nil && safeRealpath(state.Cwd) != safeRealpath(cwd)
 	promptChanged := state != nil && state.PromptDigest != promptDigest
 	if promptChanged {
-		b.debugf("sync: system prompt append changed; importing pi history piSession=%s", piSessionID)
+		b.debugf("sync: system prompt changed; importing pi history piSession=%s", piSessionID)
+	}
+	// The prompt is written into the session file when the last prior Claude Code will
+	// load is not a reply: sent on stdin there, it gets a synthetic reply put before it
+	// (pi-claude-bridge #274).
+	mayInline := false
+	if inlinePrompt != nil {
+		for i := len(priors) - 1; i >= 0; i-- {
+			if !hiddenReply(priors[i]) {
+				mayInline = priors[i]["role"] != "assistant"
+				break
+			}
+		}
+	}
+	// A stdin resume after a recorded hidden reply would replay CC's retry prompt.
+	stdinAfterHiddenReply := false
+	if state != nil && compared.Equal && !mayInline {
+		tail := len(priors) - 1
+		for tail >= 0 && state.UUIDs[tail] == "" {
+			tail--
+		}
+		stdinAfterHiddenReply = tail >= 0 && hiddenReply(priors[tail])
 	}
 	var row int
 	switch {
@@ -105,7 +135,7 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 		row = 3
 	case cwdChanged:
 		row = 5
-	case compared.Equal && !state.DirtyTail:
+	case compared.Equal && !state.DirtyTail && !stdinAfterHiddenReply:
 		row = 4
 	case compared.CutCount == 0:
 		row = 5
@@ -114,8 +144,19 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 	default:
 		row = 7
 	}
+	// An inline prompt needs a fresh file: reuse may include a later CC reply, and a
+	// fork's --resume-session-at suppresses the interrupted-prompt resume.
+	writeInlinePrefix := mayInline && (row == 4 || row == 6)
+	if writeInlinePrefix {
+		row = 5
+		if compared.CutCount > 0 {
+			row = 7
+		}
+	}
 	reason := "history-difference"
 	switch {
+	case writeInlinePrefix:
+		reason = "inline-prompt"
 	case piSessionID == "":
 		reason = "unattributed-history"
 	case missingFile:
@@ -132,6 +173,8 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 		reason = "equal-digests"
 	case state.DirtyTail && compared.Equal:
 		reason = "dirty-tail"
+	case compared.Equal:
+		reason = "stdin-after-hidden-reply"
 	}
 	decision := func(path, after string) {
 		from := "none"
@@ -151,8 +194,8 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 	}
 	target := session.ID()
 	var recorded Recording
-	records := 0
-	path := "rebuild"
+	var prefix []ccsession.Record
+	parentUUID := ""
 	if row == 6 || row == 7 {
 		transcript, err := ccsession.ReadTranscript(state.CCSessionID, state.Cwd, "")
 		if err != nil {
@@ -178,10 +221,7 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 			return SyncResult{}, fmt.Errorf("sync: %w", err)
 		}
 		recorded = Recording{Digests: append(recorded.Digests, suffix.Digests...), UUIDs: append(recorded.UUIDs, suffix.UUIDs...), Cuttable: append(recorded.Cuttable, suffix.Cuttable...)}
-		if records, err = ccsession.SavePrefixSession(session, transcript[:cut.Index+1], cut.UUID); err != nil {
-			return SyncResult{}, fmt.Errorf("sync: %w", err)
-		}
-		path = "prefix-write"
+		prefix, parentUUID = transcript[:cut.Index+1], cut.UUID
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
@@ -200,11 +240,27 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 		if recorded, err = ImportHistory(session, priors, custom, convert.CollectCarriedAttachments(rawRecords(transcript)), results); err != nil {
 			return SyncResult{}, fmt.Errorf("sync: %w", err)
 		}
+	}
+	// History repair can move results ahead of a steer or drop an unmatched result:
+	// decide from the records Claude Code will read, not from the last pi message.
+	inlinePromptUUID := ""
+	if mayInline && endsAtInput(prefix, session.Records()) {
+		if err := session.AddUserMessage(inlinePrompt); err != nil {
+			return SyncResult{}, fmt.Errorf("sync: %w", err)
+		}
+		inlinePromptUUID = session.LastUUID()
+	}
+	records, path := 0, "rebuild"
+	if parentUUID != "" {
+		if records, err = ccsession.SavePrefixSession(session, prefix, parentUUID); err != nil {
+			return SyncResult{}, fmt.Errorf("sync: %w", err)
+		}
+		path = "prefix-write"
+	} else {
 		if err := session.Save(); err != nil {
 			return SyncResult{}, fmt.Errorf("sync: save session %s: %w", short(target), err)
 		}
-		records = len(session.Records())
-		if records == 0 {
+		if records = len(session.Records()); records == 0 {
 			path = "clean-start"
 		}
 	}
@@ -217,7 +273,36 @@ func (b *Bridge) syncSharedSession(host Host, piSessionID string, messages []map
 	if records > 0 {
 		resume = target
 	}
-	return SyncResult{SessionID: resume, TargetSessionID: target, Created: true, Recorded: recorded, State: state, Path: path}, nil
+	return SyncResult{SessionID: resume, TargetSessionID: target, Created: true, InlinePromptUUID: inlinePromptUUID, Recorded: recorded, State: state, Path: path}, nil
+}
+
+// endsAtInput reports whether the last conversation record Claude Code will load from
+// prefix followed by suffix is a user record: a prompt or a tool result. A reply it
+// drops on load (no visible text, no tool call) does not count.
+func endsAtInput(prefix []ccsession.Record, suffix []json.RawMessage) bool {
+	all := make([]json.RawMessage, 0, len(prefix)+len(suffix))
+	for _, r := range prefix {
+		all = append(all, json.RawMessage(r.Raw))
+	}
+	all = append(all, suffix...)
+	for i := len(all) - 1; i >= 0; i-- {
+		var rec struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content any `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(all[i], &rec) != nil {
+			continue
+		}
+		if rec.Type == "user" {
+			return true
+		}
+		if rec.Type == "assistant" && visibleReply(rec.Message.Content) {
+			return false
+		}
+	}
+	return false
 }
 
 // importForAskClaude writes pi's prior history (everything before the trailing user

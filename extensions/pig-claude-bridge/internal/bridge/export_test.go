@@ -28,12 +28,11 @@ func (h *recordingHost) ClearStatus(key string) { delete(h.statuses, key) }
 func (h *recordingHost) Notify(message, level string) {
 	h.notices = append(h.notices, level+": "+message)
 }
-func (h *recordingHost) SessionID() (string, error)    { return "", nil }
-func (h *recordingHost) Cwd() string                   { return h.cwd }
-func (h *recordingHost) AgentDir() string              { return "" }
-func (h *recordingHost) ConfigDirName() string         { return ".pig" }
-func (h *recordingHost) SystemPrompt() (string, error) { return "", nil }
-func (h *recordingHost) Mode() string                  { return "print" }
+func (h *recordingHost) SessionID() (string, error) { return "", nil }
+func (h *recordingHost) Cwd() string                { return h.cwd }
+func (h *recordingHost) AgentDir() string           { return "" }
+func (h *recordingHost) ConfigDirName() string      { return ".pig" }
+func (h *recordingHost) Mode() string               { return "print" }
 
 // newTestBridge returns a Bridge whose Claude dir and agent dir are throwaway.
 func newTestBridge(t *testing.T, debug bool) (b *Bridge, claudeDir, agentDir string) {

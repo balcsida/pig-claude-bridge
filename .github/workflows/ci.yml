@@ -32,10 +32,13 @@ jobs:
           for f in scripts/live/*.sh; do bash -n "$f"; done
           scripts/live/run-all.sh --selftest
           bash -c 'source scripts/live/lib.sh && check_deadlock_logs --selftest'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - name: Install PiG
-        run: npm install -g @pi-in-go/pig@0.5.3 && pig --version
+        # From the release, checked against its SHA256SUMS: npm has no 0.9.5.
+        run: |
+          curl -fsSL -o pig.tar.gz https://github.com/Pi-in-Go/PiG/releases/download/v0.9.5/pig-0.9.5-linux-amd64.tar.gz
+          echo "0529a6ddf72a20d13c813df8cdfcafb66640238c3bf22d1c479cf0f302a975fd  pig.tar.gz" | sha256sum -c -
+          tar -xzf pig.tar.gz -C "$RUNNER_TEMP" && rm pig.tar.gz
+          echo "$RUNNER_TEMP/pig-0.9.5-linux-amd64" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/pig-0.9.5-linux-amd64/pig" --version
       - name: Validate the extension
         run: pig install "$PWD" --validate-only --json

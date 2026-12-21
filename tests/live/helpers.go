@@ -5,6 +5,7 @@ package live
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,11 +74,39 @@ func altProviderModel(t *testing.T) (provider, model string) {
 	return provider, model
 }
 
+// bridgeConfig is a claude-bridge.json for the run. CLAUDE_BRIDGE_TEST_NO_USER_HOOKS=1 adds
+// provider.disableAllHooks (see scripts/live/lib.sh): a user hook that leaves a worker behind
+// would otherwise fail every test's survivor check.
+func bridgeConfig(content string) string {
+	if os.Getenv("CLAUDE_BRIDGE_TEST_NO_USER_HOOKS") != "1" {
+		return content
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(content), &cfg); err != nil {
+		panic("bridgeConfig: " + err.Error())
+	}
+	provider, _ := cfg["provider"].(map[string]any)
+	if provider == nil {
+		provider = map[string]any{}
+	}
+	provider["disableAllHooks"] = true
+	cfg["provider"] = provider
+	out, _ := json.Marshal(cfg)
+	return string(out) + "\n"
+}
+
 // agentDirWith returns a temp PiG agent dir holding the given files (name -> content), for Options.Env.
 func agentDirWith(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
+	if _, given := files["claude-bridge.json"]; !given {
+		files = maps.Clone(files)
+		files["claude-bridge.json"] = "{}"
+	}
 	for name, content := range files {
+		if name == "claude-bridge.json" {
+			content = bridgeConfig(content)
+		}
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -193,7 +222,7 @@ func claudeProjectDir(t *testing.T, cwd string) string {
 	return filepath.Join(dir, "projects", projectHash(resolved))
 }
 
-var queryDoneRE = regexp.MustCompile(`query done, session=([0-9a-f]+)`)
+var queryDoneRE = regexp.MustCompile(`query-end: outcome=complete ccSession=([0-9a-f]+)`)
 
 // sessionRecordsFrom reads Claude Code's transcript of the last query in a slice of the debug log from the
 // project's session directory dir, as parsed JSONL records in write order. The log carries the session id

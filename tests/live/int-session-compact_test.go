@@ -48,18 +48,17 @@ func TestIntSessionCompact(t *testing.T) {
 	}
 	preEventLog, postEventLog := fullLog[:compactIdx], fullLog[compactIdx:]
 
-	preIDs := regexp.MustCompile(`syncResult: path=(?:reuse|rebuild) sessionId=([a-f0-9-]+)`).FindAllStringSubmatch(preEventLog, -1)
+	preIDs := regexp.MustCompile(`syncResult: path=[a-z-]+ sessionId=([a-f0-9-]+)`).FindAllStringSubmatch(preEventLog, -1)
 	if len(preIDs) == 0 {
-		failWithLogs(t, h, "no pre-compact shared sessionId found in debug log")
+		failWithLogs(t, h, "no pre-compact sessionId found in debug log")
 	}
 	preCompactSessionID := preIDs[len(preIDs)-1][1]
 	t.Logf("  Pre-compact sessionId: %s", preCompactSessionID)
 
-	// Capture both the path and the rebuild flavor (preserved | rotated-post-abort | first).
-	type syncResult struct{ path, sessionID, flavor string }
+	type syncResult struct{ path, sessionID string }
 	var syncResults []syncResult
-	for _, m := range regexp.MustCompile(`syncResult: path=(reuse|rebuild|clean-start)(?: sessionId=([a-f0-9-]+) priors=\d+ (\S+))?`).FindAllStringSubmatch(postEventLog, -1) {
-		syncResults = append(syncResults, syncResult{m[1], m[2], m[3]})
+	for _, m := range regexp.MustCompile(`syncResult: path=([a-z-]+)(?: sessionId=([a-f0-9-]+))?`).FindAllStringSubmatch(postEventLog, -1) {
+		syncResults = append(syncResults, syncResult{m[1], m[2]})
 	}
 	t.Logf("  Post-event syncResults: %+v", syncResults)
 	if len(syncResults) == 0 {
@@ -74,18 +73,16 @@ func TestIntSessionCompact(t *testing.T) {
 	}
 	if first.path == "reuse" {
 		failWithLogs(t, h, "bridge took REUSE path after session_compact — CC will resume the pre-compact session. "+
-			"Expected REBUILD (or clean-start) so CC sees the post-compact history. "+
 			"Symptom: triggers Claude Code's autocompact-thrashing (issue #8) on long sessions.")
 	}
-	// Compact has no concurrent CC writer, so the rebuild should preserve the sessionId and wipe the JSONL in place.
-	if first.path == "rebuild" && first.flavor != "preserved" {
-		failWithLogs(t, h, "post-compact rebuild used flavor=%s, expected \"preserved\". Compact has no concurrent CC writer — "+
-			"it should rebuild in place (delete + create with the same UUID), not rotate. Rotating leaks orphan JSONL files.", first.flavor)
+	// The content-based sync (pi-claude-bridge #222) writes the changed history into a session of its
+	// own; the pre-compact transcript is an ancestor that a fork or a restart may still read.
+	if first.path != "rebuild" && first.path != "prefix-write" && first.path != "fork" {
+		failWithLogs(t, h, "unexpected sync path after session_compact: %s", first.path)
 	}
-	if first.path == "rebuild" && first.sessionID != preCompactSessionID {
-		failWithLogs(t, h, "post-compact rebuild preserved sessionId=%s, but expected the original pre-compact sessionId=%s. "+
-			"This means the compact summarization session replaced the shared session before the session_compact handler ran, "+
-			"orphaning the main pre-compact JSONL.", first.sessionID, preCompactSessionID)
+	if first.sessionID == "" || first.sessionID == preCompactSessionID {
+		failWithLogs(t, h, "the changed history must get a Claude Code session of its own, got %q (pre-compact %s): "+
+			"compaction must not overwrite the old transcript", first.sessionID, preCompactSessionID)
 	}
 	t.Log("PASS")
 }
