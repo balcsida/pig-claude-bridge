@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-22
+
 Catches up with pi-claude-bridge f4358a3 (0.12.0 to 0.13.3 and the unreleased commits after it). Every behaviour listed here is the TypeScript's unless marked port-only; docs/compatibility.md ("Caught up to f4358a3") lists what is deliberately different and what is not ported.
 
 - build!: the PiG Go SDK moves to `github.com/Pi-in-Go/PiG/extensions/sdk` v0.9.5 (from `github.com/MichaelKinsy/PiG/extensions/sdk` v0.7.0, where the module ends at v0.9.0). PiG 0.9.5 or newer is required. No API the bridge uses changed.
