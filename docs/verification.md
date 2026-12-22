@@ -111,6 +111,13 @@ the rebuild, attachment and parallel-result live tests that `tests/live` also ru
     debug lines the 0.5.0 session sync had replaced (`flavor=preserved`, `clearing`, `query done, session=`); they
     assert the current ones (`syncResult: path=... sessionId=...`, `session_start:new: retaining`,
     `query-end: outcome=complete ccSession=`), as the TypeScript tests do since 0.11.0.
+- 2026-12-21, claude 2.1.354 (Opus 5.6 and Sonnet 5.6): the whole package passed, `TestGetUsageAnswersWithKeyedWindows`
+  skipped on `rate_limits: null` again. Probed by hand with `Options.Model`: `claude-opus-5-6`, `claude-opus-5-6[1m]`,
+  `claude-sonnet-5-6` and `claude-sonnet-5-6[1m]` each answered on the plan, and `modelUsage` reported
+  `contextWindow` 1000000 and `maxOutputTokens` 128000 for all four. The one failure of the first run was the test's
+  own: `TestIncludeGitInstructionsFalse...` made a commit that the machine's git signed through an agent which asked
+  and timed out, so the test's commit (and those of `int-cache-git.sh`) are now unsigned. Nothing in the 2.1.354
+  changelog touches what the bridge uses besides the two models.
 - Not covered (as in TypeScript): `DISABLE_AUTO_COMPACT`, steer draining at tool boundaries, `rate_limit_event`
   shape; `updatedInput` on allow cannot be expressed through the client (it answers `can_use_tool` with the
   "not provided" error).

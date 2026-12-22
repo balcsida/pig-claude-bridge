@@ -21,7 +21,9 @@ Catches up with pi-claude-bridge f4358a3 (0.12.0 to 0.13.3 and the unreleased co
 - test: contract tests for what the above relies on, all passing against Claude Code 2.1.353: `TestAnInlinePromptAfterAToolResultResumesWithoutASyntheticReply`, `TestPigSystemPromptStaysOnThePlan`, `TestTotalTokensReminderOffDropsTheTokenCountdown`, `TestSafeModeKeepsSettingsEnvAndDropsCustomizations`, `TestUserHooksStayOutWithDisableAllHooksOrNoUserSettings`. `TestGetUsageAnswersWithKeyedWindows` skips when `get_usage` answers `rate_limits: null`, as 2.1.353 did for some minutes.
 - fix(tests): `TestAwaitWebTool` and the consume harness no longer race the query's end and a background `get_usage` (the first failed about half its runs). The live suite's survivor check no longer reports its own subshell on Linux; `TestIntSessionCompact`, `TestIntSessionNew` and `int-cross-resume.sh` assert the sync the bridge has had since 0.5.0; `CLAUDE_BRIDGE_TEST_NO_USER_HOOKS=1` runs the live suite with `provider.disableAllHooks`.
 - ci: PiG 0.9.5 is installed from its GitHub release, checked against the release's SHA256SUMS; npm has no 0.9.5.
-- docs(verification): verified against Claude Code 2.1.353 and PiG 0.9.5.
+- feat(models): Claude Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6 (`claude-sonnet-5-6`) are in the model list with 1M context. The catalog is regenerated from `@earendil-works/pi-ai` 1.11.0 (port-only), which carries both and Fable 5.2, so Fable 5.2 leaves `internal/models/pending.go`; `claude-sonnet-4-5` is no longer listed, pi-ai dropped it in 1.10.0. Probed live on Claude Code 2.1.354: both ids, bare and with `[1m]`, answer on the plan with a 1M context window and 128K output.
+- fix(tests): `TestUnknownControlSubtypeErrorText` waited for the last answer only, though each control request is answered on its own goroutine (it failed about one run in thirty). The commits the git contract test and `int-cache-git.sh` make are unsigned, so a signing agent that asks cannot stall them.
+- docs(verification): verified against Claude Code 2.1.353 and PiG 0.9.5; the contract tests pass on 2.1.354 too.
 
 ## 0.7.0 - 2026-11-22
 

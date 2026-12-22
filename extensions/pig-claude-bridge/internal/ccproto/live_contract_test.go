@@ -1223,7 +1223,8 @@ func TestIncludeGitInstructionsFalseStripsGitStatusAndKeepsThePresetStaticAcross
 		}
 	}
 	git("init", "-q")
-	git("commit", "--allow-empty", "-qm", "init")
+	// Unsigned: a signing key behind an agent that asks would block the test on the user's answer.
+	git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init")
 	opts := func(settings map[string]any, resume string) Options {
 		o := providerOptionsIn(t, repo)
 		o.MaxTurns, o.Settings, o.Resume = 1, settings, resume
